@@ -1,3 +1,4 @@
+import os
 import logging
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -107,16 +108,18 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # دالة التشغيل الرئيسية
 def main():
-    # استخدام التوكن المباشر لضمان الاستقرار الفوري
-    token = "9145376424:AAHahzC-NSRFvYuCPK2-L7djNEtQDcsKncs"
-    
+    # سحب التوكن من متغيرات البيئة في Railway أوتوماتيكياً
+    token = os.getenv("BOT_TOKEN")
+
+    if not token:
+        logger.error("No token found! Please set BOT_TOKEN in Railway variables.")
+        return
+
     app = ApplicationBuilder().token(token).build()
 
     # إضافة المعالجات (Handlers)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(handle_callback))
-    
-    # استقبال النصوص والصور العادية
     app.add_handler(MessageHandler(filters.PHOTO, handle_messages))
 
     print("Bot is running...")
