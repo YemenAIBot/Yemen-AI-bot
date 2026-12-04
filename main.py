@@ -171,8 +171,7 @@ async def handle_text_or_receipt(update: Update, context: ContextTypes.DEFAULT_T
 # دالة التشغيل الرئيسية
 def main():
     # استبدل 'BOT_TOKEN' بتوكن بوتك الفعلي من BotFather
-    app = ApplicationBuilder().token(os.getenv("BOT_TOKEN")).build()
-
+    app = ApplicationBuilder().token("9145376424:AAHahzC-NSRFvYuCPK2-L7djNEtQDcsKncs").build()
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(handle_service_type, pattern="^(type_web|type_api)$"))
