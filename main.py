@@ -140,7 +140,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
-    elif data.startswith("amount_"):
+        elif data.startswith("amount_"):
         usd_amount = float(data.split("_")[1])
         yer_amount = usd_amount * EXCHANGE_RATE
         
@@ -149,6 +149,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             user_states[user_id]["yer_amount"] = yer_amount
             action_type = user_states[user_id].get("action")
             
+            # 1. إذا كان مفتاح خارجي: نتخطى الإيميل نهائياً ونعرض حساب جيب فوراً
             if action_type == "external_api":
                 user_states[user_id]["step"] = "waiting_payment_info"
                 jeeb_msg = (
@@ -165,13 +166,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.edit_text(jeeb_msg, parse_mode="Markdown")
                 return
 
-            user_states[user_id]["step"] = "email"
-            text = (
-                f"💳 **ملخص الطلب:**\n"
-                f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
-                f"📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك:"
-            )
-            await query.message.edit_text(text, parse_mode="Markdown")
+            # 2. إذا كان اشتراك شهري للتطبيقات (يبقى يطلب الإيميل)
+            if action_type == "monthly_sub":
+                user_states[user_id]["step"] = "email"
+                text = (
+                    f"💳 **ملخص الطلب:**\n"
+                    f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
+                    f"📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك:"
+                )
+                await query.message.edit_text(text, parse_mode="Markdown")
+                return
+
+    elif data == "api_website":
+        # هذا الخيار الوحيد تقريباً الذي يبقي طلب الإيميل مفعل
+        user_states[user_id] = {"action": "website_account", "step": "email"}
+        text = "📧 أرسل **البريد الإلكتروني** الذي تريد تسجيله في موقع Yemen AI:"
+        await query.message.edit_text(text, parse_mode="Markdown")
 
     elif data == "api_website":
         user_states[user_id] = {"action": "website_account"}
