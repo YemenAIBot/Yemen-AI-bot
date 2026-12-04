@@ -122,11 +122,56 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
-    elif data.startswith("model_"):
+        elif data.startswith("model_"):
         model_choice = data.split("_")[1]
         user_states[user_id] = {"action": "external_api", "model": model_choice}
-        text = "📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك لربطه بالمفتاح:"
-        await query.message.edit_text(text, parse_mode="Markdown")
+        
+        text = (
+            f"💵 **اختر رصيد الشحن المطلوب للمفتاح:**\n"
+            f"💡 *ملاحظة هامة:* سعر الصرف الحالي `1$ = {EXCHANGE_RATE} ريال يمني`\n\n"
+            "اختر المبلغ بالدولار أدناه:"
+        )
+        keyboard = [
+            [InlineKeyboardButton("5$", callback_data="amount_5"), InlineKeyboardButton("10$", callback_data="amount_10")],
+            [InlineKeyboardButton("15$", callback_data="amount_15"), InlineKeyboardButton("20$", callback_data="amount_20")],
+            [InlineKeyboardButton("30$", callback_data="amount_30"), InlineKeyboardButton("50$", callback_data="amount_50")],
+            [InlineKeyboardButton("100$", callback_data="amount_100")],
+            [InlineKeyboardButton("🔙 العودة", callback_data="api_external")]
+        ]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif data.startswith("amount_"):
+        usd_amount = float(data.split("_")[1])
+        yer_amount = usd_amount * EXCHANGE_RATE
+        
+        if user_id in user_states:
+            user_states[user_id]["usd_amount"] = usd_amount
+            user_states[user_id]["yer_amount"] = yer_amount
+            action_type = user_states[user_id].get("action")
+            
+            if action_type == "external_api":
+                user_states[user_id]["step"] = "waiting_payment_info"
+                jeeb_msg = (
+                    f"💳 **ملخص الطلب:**\n"
+                    f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
+                    f"🏦 من فضلك اودع المبلغ المحدد عبر حساب جيب (تحويل إلى مشترك)\n"
+                    f"• **رقم الحساب:** `0773617`\n"
+                    f"• **اسم الحساب:** `لطف اسماعيل لطف عبدالاله`\n\n"
+                    f"📝 **مطلوب لتأكيد الطلب:**\n"
+                    f"أرسل الآن تفاصيل التحويل في رسالة واحدة بالصيغة الآتية:\n"
+                    f"*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*\n\n"
+                    f"⚠️ **تحذير هام:** نرجوا منكم إزالة خاصية إخفاء البيانات الشخصية حتى نستطيع تأكيد العملية أو أن العملية ستتأخر أو تلغى."
+                )
+                await query.message.edit_text(jeeb_msg, parse_mode="Markdown")
+                return
+
+            user_states[user_id]["step"] = "email"
+            text = (
+                f"💳 **ملخص الطلب:**\n"
+                f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
+                f"📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك:"
+            )
+            await query.message.edit_text(text, parse_mode="Markdown")
 
     elif data == "api_website":
         user_states[user_id] = {"action": "website_account"}
