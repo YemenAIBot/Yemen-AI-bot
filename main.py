@@ -108,13 +108,9 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # دالة التشغيل الرئيسية
 def main():
-    # سحب التوكن من متغيرات البيئة في Railway أوتوماتيكياً
-    token = os.getenv("BOT_TOKEN")
-
-    if not token:
-        logger.error("No token found! Please set BOT_TOKEN in Railway variables.")
-        return
-
+    # وضع التوكن مباشرة لضمان عدم حدوث أي خطأ في القراءة
+    token = "9145376424:AAHahzC-NSRFvYuCPK2-L7djNEtQDcsKncs"
+    
     app = ApplicationBuilder().token(token).build()
 
     # إضافة المعالجات (Handlers)
@@ -124,6 +120,3 @@ def main():
 
     print("Bot is running...")
     app.run_polling()
-
-if __name__ == "__main__":
-    main()
