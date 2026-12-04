@@ -249,27 +249,35 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     state = user_states[user_id]
-    step = state.get("step", "email")
+    step = state.get("step", "")
+    action_type = state.get("action", "")
 
+    # إذا كان يطلب الإيميل (فقط لحسابات الموقع أو الاشتراكات)
     if step == "email":
         state["email"] = text
-        state["step"] = "payment_details"
+        amount_yer = state.get("yer_amount", 0.0)
+        
+        state["step"] = "waiting_payment_info"
         user_states[user_id] = state
         
-        rate_msg = (
-            "💳 **بيانات التحويل المالي:**\n"
-            f"سعر الصرف الحالي: `1$ = {EXCHANGE_RATE} ريال يمني`\n\n"
-            "يرجى إرسال تفاصيل العملية بالصيغة التالية في رسالة واحدة:\n"
-            "*(الاسم، رقم الهاتف، المبلغ بالريال اليمني، رقم العملية)*\n\n"
-            "⚠️ *ملاحظة هامة:* تأكد من أن اسم التحويل ورقم الهاتف ظاهران بوضوح في الإيصال حتى لا يتأخر تفعيل طلبك."
+        jeeb_msg = (
+            f"💳 **تفاصيل السداد:**\n"
+            f"📌 المبلغ المطلوب تسديده: ` {amount_yer:,.0f} ريال يمني `\n\n"
+            f"🏦 من فضلك اودع المبلغ المحدد عبر حساب جيب (تحويل إلى مشترك)\n"
+            f"• **رقم الحساب:** `0773617`\n"
+            f"• **اسم الحساب:** `لطف اسماعيل لطف عبدالاله`\n\n"
+            f"📝 **مطلوب لتأكيد الطلب:**\n"
+            f"أرسل الآن تفاصيل التحويل في رسالة واحدة بالصيغة الآتية:\n"
+            f"*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*\n\n"
+            f"⚠️ **تحذير هام:** نرجوا منكم إزالة خاصية إخفاء البيانات الشخصية حتى نستطيع تأكيد العملية أو أن العملية ستتأخر أو تلغى."
         )
-        await update.message.reply_text(rate_msg, parse_mode="Markdown")
-        
-    elif step == "payment_details":
+        await update.message.reply_text(jeeb_msg, parse_mode="Markdown")
+
+    elif step == "waiting_payment_info":
         state["payment_info"] = text
         state["step"] = "waiting_photo"
         user_states[user_id] = state
-        await update.message.reply_text("📸 ممتاز! الآن قم بإرسال **صورة إيصال التحويل** كصورة (Photo) لتأكيد الطلب.")
+        await update.message.reply_text("📸 ممتاز! الآن قم بإرسال **صورة إيصال التحويل** كصورة لتأكيد الطلب نهائياً.")
 
 # ----------------- استقبال صور الإيصالات والمعالجة الذكية -----------------
 async def handle_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
