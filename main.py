@@ -249,6 +249,10 @@ async def handle_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
+# ----------------- معالجة الأزرار والقوائم (التحديث الجديد) -----------------
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
     data = query.data
     user_id = query.from_user.id
     
@@ -297,14 +301,33 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if user_id in user_states:
             user_states[user_id]["usd_amount"] = usd_amount
             user_states[user_id]["yer_amount"] = yer_amount
-            user_states[user_id]["step"] = "email"
+            action_type = user_states[user_id].get("action")
+            
+            # إذا كان مفتاح خارجي: نتخطى خطوة الإيميل ونعرض تفاصيل حساب الجيب فوراً
+            if action_type == "external_api":
+                user_states[user_id]["step"] = "waiting_payment_info"
+                jeeb_msg = (
+                    f"💳 **ملخص الطلب:**\n"
+                    f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
+                    f"🏦 من فضلك اودع المبلغ المحدد عبر حساب جيب (تحويل إلى مشترك)\n"
+                    f"• **رقم الحساب:** `0773617`\n"
+                    f"• **اسم الحساب:** `لطف اسماعيل لطف عبدالاله`\n\n"
+                    f"📝 **مطلوب لتأكيد الطلب:**\n"
+                    f"أرسل الآن تفاصيل التحويل في رسالة واحدة بالصيغة الآتية:\n"
+                    f"*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*\n\n"
+                    f"⚠️ **تحذير هام:** نرجوا منكم إزالة خاصية إخفاء البيانات الشخصية حتى نستطيع تأكيد العملية أو أن العملية ستتأخر أو تلغى."
+                )
+                await query.message.edit_text(jeeb_msg, parse_mode="Markdown")
+                return
 
-        text = (
-            f"💳 **ملخص الطلب:**\n"
-            f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
-            f"📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك لربطه بالمفتاح:"
-        )
-        await query.message.edit_text(text, parse_mode="Markdown")
+            # للمسارات الأخرى التي تتطلب إيميل (مثل حسابات الموقع أو الاشتراكات)
+            user_states[user_id]["step"] = "email"
+            text = (
+                f"💳 **ملخص الطلب:**\n"
+                f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
+                f"📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك:"
+            )
+            await query.message.edit_text(text, parse_mode="Markdown")
 
     elif data == "api_website":
         user_states[user_id] = {"action": "website_account", "step": "email"}
@@ -332,23 +355,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await conn.close()
         balance = user_data["balance"] if user_data else 0.0
         
-        text = (
-            f"📊 **سجل الاستهلاك والرصيد:**\n\n"
-            f"💰 رصيدك الحالي: **${balance:.2f}**\n"
-            f"📈 إجمالي الاستهلاك: *(قيد التحديث)*"
-        )
+        text = f"📊 رصيدك الحالي: **${balance:.2f}**"
         keyboard = [[InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]]
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
     elif data == "ref_link":
         bot_username = (await context.bot.get_me()).username
         ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
-        text = f"🎁 **نظام الدعوات:**\n\nرابطك الخاص:\n`{ref_link}`"
+        text = f"🎁 **رابط الدعوة:**\n`{ref_link}`"
         keyboard = [[InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]]
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
     elif data == "support":
-        text = "📞 الدعم الفني والإدارة:\n@SupportAdmin"
+        text = "📞 الدعم الفني: @SupportAdmin"
         keyboard = [[InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]]
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -371,27 +390,24 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if step == "email":
         state["email"] = text
-        action_type = state.get("action")
         amount_yer = state.get("yer_amount", 0.0)
         
-        # إظهار صفحة حساب الجيب ومطالبة بيانات المودع عند شراء مفتاح خارجي
-        if action_type == "external_api":
-            jeeb_msg = (
-                f"🏦 **تفاصيل الحساب للتحويل (حساب الجيب):**\n\n"
-                f"📌 المبلغ المطلوب تسديده: ` {amount_yer:,.0f} ريال يمني `\n"
-                f"💳 **رقم حساب الجيب:** `1234567890`\n"
-                f"👤 **اسم الحساب:** `Yemen AI Platform`\n\n"
-                "📝 **مطلوب لتأكيد الطلب:**\n"
-                "أرسل الآن تفاصيل التحويل في رسالة واحدة بالصيغة الآتية:\n"
-                "*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*"
-            )
-            state["step"] = "waiting_payment_info"
-            user_states[user_id] = state
-            await update.message.reply_text(jeeb_msg, parse_mode="Markdown")
-        else:
-            state["step"] = "waiting_payment_info"
-            user_states[user_id] = state
-            await update.message.reply_text("💳 أرسل تفاصيل التحويل المالي (الاسم، الهاتف، رقم العملية):", parse_mode="Markdown")
+        state["step"] = "waiting_payment_info"
+        user_states[user_id] = state
+        
+        # رسالة حساب الجيب للخدمات الأخرى التي تتطلب إيميل
+        jeeb_msg = (
+            f"💳 **تفاصيل السداد:**\n"
+            f"📌 المبلغ المطلوب تسديده: ` {amount_yer:,.0f} ريال يمني `\n\n"
+            f"🏦 من فضلك اودع المبلغ المحدد عبر حساب جيب (تحويل إلى مشترك)\n"
+            f"• **رقم الحساب:** `0773617`\n"
+            f"• **اسم الحساب:** `لطف اسماعيل لطف عبدالاله`\n\n"
+            f"📝 **مطلوب لتأكيد الطلب:**\n"
+            f"أرسل الآن تفاصيل التحويل في رسالة واحدة بالصيغة الآتية:\n"
+            f"*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*\n\n"
+            f"⚠️ **تحذير هام:** نرجوا منكم إزالة خاصية إخفاء البيانات الشخصية حتى نستطيع تأكيد العملية أو أن العملية ستتأخر أو تلغى."
+        )
+        await update.message.reply_text(jeeb_msg, parse_mode="Markdown")
 
     elif step == "waiting_payment_info":
         state["payment_info"] = text
