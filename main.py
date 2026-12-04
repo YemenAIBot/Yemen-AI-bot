@@ -245,41 +245,159 @@ async def handle_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
                        payment_info, user_id, 0.0, 0.0, state.get("action"), "pending")
     await conn.close()
 
-    action_type = state.get("action")
+# ----------------- معالجة الأزرار والقوائم (التحديث الجديد) -----------------
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+    user_id = query.from_user.id
     
-    if action_type in ["external_api", "website_account"]:
-        # مسار آلي سريع ومراجعة خلفية
-        await update.message.reply_text(
-            "📥 **تم استلام إيصال الدفع بنجاح!**\n\n"
-            "جاري معالجة طلبك والتحقق من البيانات وإنشاء المفتاح/الحساب أوتوماتيكياً... انتظر لحظات ⏳"
-        )
-        # هنا يتم تفعيل الحساب أوتوماتيكياً وإرسال المفتاح
-        del user_states[user_id]
+    if data == "buy_api_menu":
+        text = "🛍️ **قسم شراء مفاتيح الـ API وحسابات المنصة:**\n\nاختر نوع الخدمة التي تريدها:"
+        keyboard = [
+            [InlineKeyboardButton("🔗 مفتاح API لتطبيق خارجي (Chatbox/Cherry)", callback_data="api_external")],
+            [InlineKeyboardButton("🌐 إنشاء حساب بريد مع رصيد في موقع Yemen AI", callback_data="api_website")],
+            [InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]
+        ]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif data == "api_external":
+        text = "🤖 **اختر نوع النموذج (Model Scope) المفضل لمفتاحك:**"
+        keyboard = [
+            [InlineKeyboardButton("🟢 نموذج GPT (شامل وسريع)", callback_data="model_gpt")],
+            [InlineKeyboardButton("🟣 نموذج Claude (ذكي للمهام المعقدة)", callback_data="model_claude")],
+            [InlineKeyboardButton("🌐 كل النماذج المتاحة (Global)", callback_data="model_all")],
+            [InlineKeyboardButton("🔙 العودة", callback_data="buy_api_menu")]
+        ]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif data.startswith("model_"):
+        model_choice = data.split("_")[1]
+        user_states[user_id] = {"action": "external_api", "model": model_choice}
         
-    elif action_type == "monthly_sub":
-        # اشتراك شهري يتطلب إشعار الإدارة لتسليم بيانات الحساب
-        await update.message.reply_text(
-            "📥 **تم إرسال طلب الاشتراك بنجاح!**\n\n"
-            "تم تحويل طلبك إلى الإدارة لمراجعة الإيصال وتجهيز (إيميل وكلمة مرور الاشتراك) الخاص بك. سيتم إرساله لك هنا قريباً ⏳"
+        # ظهور اختيار الرصيد من 5$ إلى 100$ مع توضيح سعر الصرف
+        text = (
+            f"💵 **اختر رصيد الشحن المطلوب للمفتاح:**\n"
+            f"💡 *ملاحظة هامة:* سعر الصرف الحالي `1$ = {EXCHANGE_RATE} ريال يمني`\n\n"
+            "اختر المبلغ بالدولار أدناه:"
         )
+        keyboard = [
+            [InlineKeyboardButton("5$", callback_data="amount_5"), InlineKeyboardButton("10$", callback_data="amount_10")],
+            [InlineKeyboardButton("15$", callback_data="amount_15"), InlineKeyboardButton("20$", callback_data="amount_20")],
+            [InlineKeyboardButton("30$", callback_data="amount_30"), InlineKeyboardButton("50$", callback_data="amount_50")],
+            [InlineKeyboardButton("100$", callback_data="amount_100")],
+            [InlineKeyboardButton("🔙 العودة", callback_data="api_external")]
+        ]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif data.startswith("amount_"):
+        usd_amount = float(data.split("_")[1])
+        yer_amount = usd_amount * EXCHANGE_RATE
         
-        # إرسال إشعار منسق وممتاز لمجموعة الإدارة
-        admin_text = (
-            f"🔔 **طلب اشتراك شهري جديد بانتظار الإدارة!**\n\n"
-            f"👤 صاحب الطلب: `{user_id}`\n"
-            f"📧 الإيميل: `{state.get('email')}`\n"
-            f"📱 التطبيق المطلوب: `التطبيق رقم {state.get('app')}`\n"
-            f"📄 تفاصيل التحويل: `{payment_info}`\n"
+        if user_id in user_states:
+            user_states[user_id]["usd_amount"] = usd_amount
+            user_states[user_id]["yer_amount"] = yer_amount
+            user_states[user_id]["step"] = "email"
+
+        text = (
+            f"💳 **ملخص الطلب:**\n"
+            f"🔹 الرصيد المختار: **${usd_amount}** (يعادل: **{yer_amount:,.0f} ريال يمني**)\n\n"
+            f"📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك لربطه بالمفتاح:"
         )
-        keyboard = [[InlineKeyboardButton("✅ تأكيد وإرسال بيانات الاشتراك", callback_data=f"admin_approve_{user_id}")]]
-        await context.bot.send_photo(
-            chat_id=ADMIN_GROUP_ID,
-            photo=photo_file.file_id,
-            caption=admin_text,
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown"
+        await query.message.edit_text(text, parse_mode="Markdown")
+
+    elif data == "api_website":
+        user_states[user_id] = {"action": "website_account", "step": "email"}
+        text = "📧 أرسل **البريد الإلكتروني** الذي تريد تسجيله في موقع Yemen AI:"
+        await query.message.edit_text(text, parse_mode="Markdown")
+
+    elif data == "buy_sub_menu":
+        text = "🗓️ **اختر التطبيق المراد الاشتراك به شهرياً:**"
+        keyboard = [
+            [InlineKeyboardButton("📱 تطبيق الذكاء الاصطناعي (1)", callback_data="sub_app_1")],
+            [InlineKeyboardButton("💻 تطبيق البرمجة والمساعد (2)", callback_data="sub_app_2")],
+            [InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]
+        ]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif data.startswith("sub_app_"):
+        app_name = data.split("_")[2]
+        user_states[user_id] = {"action": "monthly_sub", "app": app_name, "step": "email"}
+        text = f"🗓️ لقد اخترت الاشتراك في التطبيق رقم ({app_name}).\n\n📧 من فضلك أرسل **بريدك الإلكتروني**:"
+        await query.message.edit_text(text, parse_mode="Markdown")
+
+    elif data == "check_usage":
+        conn = await asyncpg.connect(DATABASE_URL)
+        user_data = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", user_id)
+        await conn.close()
+        balance = user_data["balance"] if user_data else 0.0
+        
+        text = (
+            f"📊 **سجل الاستهلاك والرصيد:**\n\n"
+            f"💰 رصيدك الحالي: **${balance:.2f}**\n"
+            f"📈 إجمالي الاستهلاك: *(قيد التحديث)*"
         )
-        del user_states[user_id]
+        keyboard = [[InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif data == "ref_link":
+        bot_username = (await context.bot.get_me()).username
+        ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
+        text = f"🎁 **نظام الدعوات:**\n\nرابطك الخاص:\n`{ref_link}`"
+        keyboard = [[InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+
+    elif data == "support":
+        text = "📞 الدعم الفني والإدارة:\n@SupportAdmin"
+        keyboard = [[InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]]
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif data == "back_to_start":
+        if user_id in user_states:
+            del user_states[user_id]
+        await start(update, context)
+
+# ----------------- معالجة رسائل البريد وحساب الجيب -----------------
+async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    text = update.message.text
+    
+    if user_id not in user_states:
+        await update.message.reply_text("يرجى استخدام الأوامر أو القائمة الرئيسية للبدء. اضغط /start")
+        return
+
+    state = user_states[user_id]
+    step = state.get("step", "")
+
+    if step == "email":
+        state["email"] = text
+        action_type = state.get("action")
+        amount_yer = state.get("yer_amount", 0.0)
+        
+        # إظهار صفحة حساب الجيب ومطالبة بيانات المودع عند شراء مفتاح خارجي
+        if action_type == "external_api":
+            jeeb_msg = (
+                f"🏦 **تفاصيل الحساب للتحويل (حساب الجيب):**\n\n"
+                f"📌 المبلغ المطلوب تسديده: ` {amount_yer:,.0f} ريال يمني `\n"
+                f"💳 **رقم حساب الجيب:** `1234567890`\n"
+                f"👤 **اسم الحساب:** `Yemen AI Platform`\n\n"
+                "📝 **مطلوب لتأكيد الطلب:**\n"
+                "أرسل الآن تفاصيل التحويل في رسالة واحدة بالصيغة الآتية:\n"
+                "*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*"
+            )
+            state["step"] = "waiting_payment_info"
+            user_states[user_id] = state
+            await update.message.reply_text(jeeb_msg, parse_mode="Markdown")
+        else:
+            state["step"] = "waiting_payment_info"
+            user_states[user_id] = state
+            await update.message.reply_text("💳 أرسل تفاصيل التحويل المالي (الاسم، الهاتف، رقم العملية):", parse_mode="Markdown")
+
+    elif step == "waiting_payment_info":
+        state["payment_info"] = text
+        state["step"] = "waiting_photo"
+        user_states[user_id] = state
+        await update.message.reply_text("📸 ممتاز! الآن قم بإرسال **صورة إيصال التحويل** كصورة لتأكيد الطلب نهائياً.")
 
 # ----------------- التشغيل الرئيسي -----------------
 def main():
