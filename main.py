@@ -122,15 +122,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
         await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
 
-        elif data.startswith("model_"):
+            elif data.startswith("model_"):
         model_choice = data.split("_")[1]
         user_states[user_id] = {"action": "external_api", "model": model_choice}
         
-        text = (
-            f"💵 **اختر رصيد الشحن المطلوب للمفتاح:**\n"
-            f"💡 *ملاحظة هامة:* سعر الصرف الحالي `1$ = {EXCHANGE_RATE} ريال يمني`\n\n"
-            "اختر المبلغ بالدولار أدناه:"
-        )
+        text = "💵 اختر رصيد الشحن المطلوب للمفتاح:\n💡 ملاحظة هامة: سعر الصرف الحالي 1$ = 535 ريال يمني\n\nاختر المبلغ بالدولار أدناه:"
+        
         keyboard = [
             [InlineKeyboardButton("5$", callback_data="amount_5"), InlineKeyboardButton("10$", callback_data="amount_10")],
             [InlineKeyboardButton("15$", callback_data="amount_15"), InlineKeyboardButton("20$", callback_data="amount_20")],
