@@ -548,16 +548,15 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ----------------- التشغيل الرئيسي -----------------
 def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-
+    
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_messages))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photos))
-
+    
     print("Bot is running smoothly with full features...")
     app.run_polling()
 
 if __name__ == "__main__":
-    import asyncio
-    asyncio.get_event_loop().run_until_complete(init_db())
     main()
+
