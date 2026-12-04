@@ -1,4 +1,3 @@
-import os
 import logging
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
@@ -17,15 +16,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# تخزين مؤقت لبيانات العميل أثناء محادثة الشراء
 user_sessions = {}
 
 # 1. الترحيب والشرح المفصل (أمر /start)
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     welcome_text = (
-        f"مرحباً بك يا **{user.first_name}** في بوت Yemen AI 🤖\n\n"
-        "منصة متكاملة للحصول على مفاتيح واجهات البرمجة (APIs) وحزم الذكاء الاصطناعي بسهولة ويسر.\n\n"
+        f"مرحباً بك يا {user.first_name} في بوت Yemen AI 🤖\n\n"
+        "منصة متكاملة للحصول على مفاتيح واجهات البرمجة وحزم الذكاء الاصطناعي بسهولة ويسر.\n\n"
         "اختر ما يناسب احتياجك من القائمة أدناه للبدء:"
     )
     
@@ -36,69 +34,63 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    # التحقق مما إذا كان الطلب ناتجاً عن ضغطة زر أو أمر عادي
     if update.message:
-        await update.message.reply_text(welcome_text, reply_markup=reply_markup, parse_mode="Markdown")
+        await update.message.reply_text(welcome_text, reply_markup=reply_markup)
     elif update.callback_query:
         query = update.callback_query
         await query.answer()
-        await query.message.edit_text(welcome_text, reply_markup=reply_markup, parse_mode="Markdown")
+        await query.message.edit_text(welcome_text, reply_markup=reply_markup)
 
 # 2. التعامل مع خيارات القائمة والأزرار
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    
     data = query.data
     
     if data == "buy_api":
         text = (
-            "🤖 **قسم شراء مفاتيح الـ API:**\n\n"
+            "🤖 قسم شراء مفاتيح الـ API:\n\n"
             "يرجى التحويل إلى أحد الحسابات المعتمدة، ثم إرسال صورة إيصال التحويل إلى البوت هنا لتفعيل طلبك فوراً."
         )
         keyboard = [
             [InlineKeyboardButton("📤 إرسال إيصال التحويل الآن", callback_data="send_receipt")],
             [InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]
         ]
-        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
         
     elif data == "send_receipt":
         text = (
-            "📸 **إرسال إيصال الدفع:**\n\n"
-            "من فضلك قم بإرسال صورة الإيصال أو سكرين شوت التحويل مباشرة في هذه المحادثة، وسيتم مراجعته وتفعيل اشتراكك في أقرب وقت."
+            "📸 إرسال إيصال الدفع:\n\n"
+            "من فضلك قم بإرسال صورة الإيصال أو سكرين شوت التحويل مباشرة في هذه المحادثة، وسيتم مراجعته وتفعيل اشتراكك قريباً."
         )
         keyboard = [
             [InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]
         ]
-        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
         user_sessions[query.from_user.id] = "waiting_for_receipt"
         
     elif data == "support":
         text = (
-            "📞 **الدعم الفني:**\n\n"
+            "📞 الدعم الفني:\n\n"
             "لأي استفسار أو مشكلة تقنية، يمكنك التواصل مباشرة مع الإدارة عبر المعرف التالي:\n"
             "@SupportAdmin"
         )
         keyboard = [
             [InlineKeyboardButton("🔙 العودة للقائمة الرئيسية", callback_data="back_to_start")]
         ]
-        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+        await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup(keyboard))
         
     elif data == "back_to_start":
         await start(update, context)
 
-# 3. استقبال الصور (الإيصالات) والنصوص من العملاء
+# 3. استقبال الصور والنصوص
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    
-    # إذا كان المستخدم في حالة انتظار إرسال الإيصال
     if update.message.photo:
         await update.message.reply_text(
-            "📥 **تم استلام صورة الإيصال بنجاح!**\n\n"
-            "جاري التحقق من الحساب وتجهيز المفتاح الخاص بك. شكراً لصبرك، سيتم الرد عليك قريباً جداً ⏳",
-            parse_mode="Markdown"
+            "📥 تم استلام صورة الإيصال بنجاح!\n\n"
+            "جاري التحقق من الحساب وتجهيز المفتاح الخاص بك. شكراً لصبرك، سيتم الرد عليك قريباً ⏳"
         )
-        # إزالة حالة الانتظار بعد الاستلام
         if user_id in user_sessions:
             del user_sessions[user_id]
     else:
@@ -108,15 +100,15 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # دالة التشغيل الرئيسية
 def main():
-    # وضع التوكن مباشرة لضمان عدم حدوث أي خطأ في القراءة
     token = "9145376424:AAHahzC-NSRFvYuCPK2-L7djNEtQDcsKncs"
-    
     app = ApplicationBuilder().token(token).build()
 
-    # إضافة المعالجات (Handlers)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.PHOTO, handle_messages))
 
     print("Bot is running...")
     app.run_polling()
+
+if __name__ == "__main__":
+    main()
