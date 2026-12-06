@@ -1,5 +1,0 @@
-[phases.setup]
-nixPkgs = ["python3", "postgresql"]
-
-[phases.build]
-cmds = ["pip install -r requirements.txt"]
