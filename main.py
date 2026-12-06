@@ -17,7 +17,7 @@ import aiohttp
 import asyncpg
 from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -28,7 +28,7 @@ from telegram.ext import (
     filters,
 )
 
-BOT_VERSION = "2026-12-07-v10"
+BOT_VERSION = "2026-12-07-v11"
 
 # =====================================================================
 #  اللوجات
@@ -694,55 +694,85 @@ async def maybe_grant_referral(bot, buyer_id):
         )
 
 
+async def safe_answer(query, text=None, show_alert=False):
+    """يرد على الضغطة دون أن يوقف الدالة إذا تأخر تيليجرام أو انتهت صلاحية الضغطة"""
+    try:
+        await query.answer(text, show_alert=show_alert)
+        return True
+    except BadRequest as e:  # ضغطة قديمة/منتهية
+        logger.info(f"query.answer skipped: {e}")
+    except NetworkError as e:  # يشمل TimedOut
+        logger.warning(f"query.answer network error: {e}")
+    return False
+
+
 async def safe_edit(query, text, keyboard=None, parse_mode="Markdown"):
     markup = InlineKeyboardMarkup(keyboard) if keyboard else None
-    try:
-        await query.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
-    except BadRequest as e:
-        msg = str(e).lower()
-        if "not modified" in msg:
+    for attempt in range(3):
+        try:
+            await query.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
             return
-        if parse_mode and "parse entities" in msg:
-            # خطأ في تنسيق Markdown: أعد المحاولة كنص عادي بدل أن يبقى العميل أمام رسالة قديمة
-            try:
-                await query.message.edit_text(text, reply_markup=markup)
-            except BadRequest as e2:
-                if "not modified" not in str(e2).lower():
-                    logger.error(f"edit_text plain failed: {e2}")
+        except BadRequest as e:
+            msg = str(e).lower()
+            if "not modified" in msg:
+                return
+            if parse_mode and "parse entities" in msg:
+                # خطأ في تنسيق Markdown: أعد المحاولة كنص عادي بدل أن يبقى العميل أمام رسالة قديمة
+                try:
+                    await query.message.edit_text(text, reply_markup=markup)
+                except BadRequest as e2:
+                    if "not modified" not in str(e2).lower():
+                        logger.error(f"edit_text plain failed: {e2}")
+                except NetworkError as e2:
+                    logger.warning(f"edit_text plain network error: {e2}")
+                return
+            logger.error(f"edit_text failed: {e}")
             return
-        logger.error(f"edit_text failed: {e}")
+        except NetworkError as e:  # TimedOut وغيره: أعد المحاولة
+            logger.warning(f"edit_text network error (try {attempt + 1}/3): {e}")
+            await asyncio.sleep(1 + attempt)
 
 
 async def notify_user(bot, user_id, text, markdown=True, markup=None):
-    try:
-        await bot.send_message(
-            user_id, text, parse_mode="Markdown" if markdown else None, reply_markup=markup
-        )
-        return True
-    except BadRequest as e:
-        if markdown and "parse entities" in str(e).lower():
-            try:
-                await bot.send_message(user_id, text, reply_markup=markup)
-                return True
-            except Exception as e2:
-                logger.error(f"notify_user plain failed ({user_id}): {e2}")
-                return False
-        logger.error(f"notify_user failed ({user_id}): {e}")
-        return False
-    except Exception as e:
-        logger.error(f"notify_user failed ({user_id}): {e}")
-        return False
+    for attempt in range(3):
+        try:
+            await bot.send_message(
+                user_id, text, parse_mode="Markdown" if markdown else None, reply_markup=markup
+            )
+            return True
+        except BadRequest as e:
+            if markdown and "parse entities" in str(e).lower():
+                try:
+                    await bot.send_message(user_id, text, reply_markup=markup)
+                    return True
+                except Exception as e2:
+                    logger.error(f"notify_user plain failed ({user_id}): {e2}")
+                    return False
+            logger.error(f"notify_user failed ({user_id}): {e}")
+            return False
+        except NetworkError as e:  # TimedOut وغيره: أعد المحاولة
+            logger.warning(f"notify_user network error ({user_id}) try {attempt + 1}/3: {e}")
+            await asyncio.sleep(1 + attempt)
+        except Exception as e:
+            logger.error(f"notify_user failed ({user_id}): {e}")
+            return False
+    return False
 
 
 async def notify_admin(bot, text, markup=None):
     if not ADMIN_GROUP_ID:
         return False
-    try:
-        await bot.send_message(ADMIN_GROUP_ID, text[:4000], reply_markup=markup)
-        return True
-    except Exception as e:
-        logger.error(f"notify_admin failed: {e}")
-        return False
+    for attempt in range(3):
+        try:
+            await bot.send_message(ADMIN_GROUP_ID, text[:4000], reply_markup=markup)
+            return True
+        except NetworkError as e:
+            logger.warning(f"notify_admin network error try {attempt + 1}/3: {e}")
+            await asyncio.sleep(1 + attempt)
+        except Exception as e:
+            logger.error(f"notify_admin failed: {e}")
+            return False
+    return False
 
 
 async def reply_long(message, text, reply_markup=None, **kw):
@@ -2430,11 +2460,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if cfg("maintenance") and data.startswith(BUY_PREFIXES):
-        await query.answer(cfg("maintenance_text")[:190], show_alert=True)
+        await safe_answer(query, cfg("maintenance_text")[:190], show_alert=True)
         return
 
     if not data.startswith("subplan_"):  # subplan_ يرد على الضغطة بنفسه (قد يعرض تنبيهاً)
-        await query.answer()
+        await safe_answer(query)
 
     if data == "buy_api_menu":
         await safe_edit(
@@ -2583,17 +2613,17 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             plan_id = int(data[len("subplan_"):])
         except ValueError:
-            await query.answer()
+            await safe_answer(query)
             return
         async with pool.acquire() as conn:
             plan = await conn.fetchrow("SELECT id, category, name, price FROM sub_plans WHERE id=$1", plan_id)
         if not plan:
-            await query.answer("هذا الاشتراك لم يعد موجوداً", show_alert=True)
+            await safe_answer(query, "هذا الاشتراك لم يعد موجوداً", show_alert=True)
             return
         if not plan["price"]:
-            await query.answer("هذا الاشتراك غير متاح حالياً", show_alert=True)
+            await safe_answer(query, "هذا الاشتراك غير متاح حالياً", show_alert=True)
             return
-        await query.answer()
+        await safe_answer(query)
         price = float(plan["price"])
         list_yer = price * cfg("exchange_rate")
         has_discount = await reward_available(user_id)
@@ -2682,24 +2712,24 @@ async def user_recheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async with pool.acquire() as conn:
         tx = await conn.fetchrow("SELECT user_id, status FROM transactions WHERE transaction_id=$1", tx_key)
     if not tx or tx["user_id"] != query.from_user.id:
-        await query.answer("الطلب غير موجود", show_alert=True)
+        await safe_answer(query, "الطلب غير موجود", show_alert=True)
         return
     if tx["status"] in ("paid", "delivered", "failed"):
-        await query.answer("✅ تم تأكيد طلبك مسبقاً", show_alert=True)
+        await safe_answer(query, "✅ تم تأكيد طلبك مسبقاً", show_alert=True)
         return
     if tx["status"] == "review":
-        await query.answer("🔎 طلبك قيد المراجعة من الإدارة", show_alert=True)
+        await safe_answer(query, "🔎 طلبك قيد المراجعة من الإدارة", show_alert=True)
         return
     if tx["status"] == "rejected":
-        await query.answer("❌ تم رفض هذا الطلب", show_alert=True)
+        await safe_answer(query, "❌ تم رفض هذا الطلب", show_alert=True)
         return
     res = await try_match_tx(context.bot, tx_key)
     if res == "matched":
-        await query.answer("✅ تم التحقق من التحويل", show_alert=True)
+        await safe_answer(query, "✅ تم التحقق من التحويل", show_alert=True)
     elif res == "review":
-        await query.answer("🔎 طلبك قيد المراجعة من الإدارة", show_alert=True)
+        await safe_answer(query, "🔎 طلبك قيد المراجعة من الإدارة", show_alert=True)
     else:
-        await query.answer("⏳ لم تصل رسالة التحويل بعد، حاول بعد دقائق", show_alert=True)
+        await safe_answer(query, "⏳ لم تصل رسالة التحويل بعد، حاول بعد دقائق", show_alert=True)
 
 
 # =====================================================================
@@ -2708,11 +2738,11 @@ async def user_recheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if query.message.chat.id != ADMIN_GROUP_ID:
-        await query.answer("غير مصرح", show_alert=True)
+        await safe_answer(query, "غير مصرح", show_alert=True)
         return
 
     if "|" not in query.data:
-        await query.answer()
+        await safe_answer(query)
         return
     action, tx_key = query.data.split("|", 1)
     bot = context.bot
@@ -2731,9 +2761,9 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 tx_key,
             )
         if not tx:
-            await query.answer("تمت معالجة هذا الطلب سابقاً", show_alert=True)
+            await safe_answer(query, "تمت معالجة هذا الطلب سابقاً", show_alert=True)
             return
-        await query.answer("جاري التنفيذ")
+        await safe_answer(query, "جاري التنفيذ")
         await mark(f"✅ تم التأكيد يدوياً بواسطة {query.from_user.full_name}")
         await consume_sms_for(tx)
         await run_fulfill(bot, tx)
@@ -2746,9 +2776,9 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 tx_key,
             )
         if not tx:
-            await query.answer("تمت معالجة هذا الطلب سابقاً", show_alert=True)
+            await safe_answer(query, "تمت معالجة هذا الطلب سابقاً", show_alert=True)
             return
-        await query.answer("تم الرفض")
+        await safe_answer(query, "تم الرفض")
         if tx["discount_applied"]:
             async with pool.acquire() as conn:
                 await conn.execute(
@@ -2768,10 +2798,10 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 tx_key,
             )
         if not ok:
-            await query.answer("الطلب غير جاهز أو تم تسليمه", show_alert=True)
+            await safe_answer(query, "الطلب غير جاهز أو تم تسليمه", show_alert=True)
             return
         admin_states[query.from_user.id] = tx_key
-        await query.answer()
+        await safe_answer(query)
         await query.message.reply_text(
             f"✉️ {query.from_user.full_name}: أرسل الآن إيميل الاشتراك للطلب {tx_key[:8]} في رسالة واحدة."
         )
@@ -2785,9 +2815,9 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 tx_key,
             )
         if not tx:
-            await query.answer("لا يوجد إيميل أو تم التسليم مسبقاً", show_alert=True)
+            await safe_answer(query, "لا يوجد إيميل أو تم التسليم مسبقاً", show_alert=True)
             return
-        await query.answer("تم الإرسال")
+        await safe_answer(query, "تم الإرسال")
         sent = await notify_user(
             bot, tx["user_id"],
             f"🎉 *تم تجهيز اشتراكك ({md_escape(tx['plan'])})!*\n\n"
@@ -2800,10 +2830,10 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with pool.acquire() as conn:
             tx = await conn.fetchrow("SELECT * FROM transactions WHERE transaction_id=$1", tx_key)
         if not tx or tx["type"] != "external_api" or not tx["delivered_value"]:
-            await query.answer("المفتاح غير موجود", show_alert=True)
+            await safe_answer(query, "المفتاح غير موجود", show_alert=True)
             return
         if action == "adm_kdel":
-            await query.answer()
+            await safe_answer(query)
             await query.message.reply_text(
                 f"⚠️ هل تريد حذف المفتاح {tx_key[:8]} نهائياً من LiteLLM؟",
                 reply_markup=InlineKeyboardMarkup([[
@@ -2815,15 +2845,15 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await key_action(tx, verb)
         except Exception as e:
-            await query.answer(f"فشل: {str(e)[:150]}", show_alert=True)
+            await safe_answer(query, f"فشل: {str(e)[:150]}", show_alert=True)
             return
-        await query.answer("تم")
+        await safe_answer(query, "تم")
         await query.message.reply_text(
             f"{KEY_VERB_DONE[verb]} {tx_key[:8]} (بواسطة {query.from_user.full_name})"
         )
 
     else:
-        await query.answer()
+        await safe_answer(query)
 
 
 # =====================================================================
@@ -3060,13 +3090,27 @@ async def on_shutdown(app: Application):
 
 
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Unhandled error", exc_info=context.error)
+    err = context.error
+    if isinstance(err, NetworkError):  # TimedOut وغيره: مشكلة شبكة مؤقتة، لا حاجة لطباعة تتبع طويل
+        logger.warning(f"Telegram network error: {err}")
+        return
+    logger.error("Unhandled error", exc_info=err)
 
 
 def main():
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
+        .connect_timeout(20)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(30)
+        .connection_pool_size(32)
+        .get_updates_connect_timeout(20)
+        .get_updates_read_timeout(40)
+        .get_updates_write_timeout(30)
+        .get_updates_pool_timeout(30)
+        .concurrent_updates(True)
         .post_init(on_startup)
         .post_shutdown(on_shutdown)
         .build()
@@ -3116,7 +3160,7 @@ def main():
     app.add_error_handler(on_error)
 
     logger.info(f"Bot is running... version {BOT_VERSION}")
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
 
 
 if __name__ == "__main__":
