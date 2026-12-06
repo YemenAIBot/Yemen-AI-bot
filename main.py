@@ -1,10 +1,12 @@
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
 import sys
+from urllib.parse import parse_qs
 
 import aiohttp
 import asyncpg
@@ -48,7 +50,7 @@ LITELLM_MASTER_KEY = os.getenv("LITELLM_MASTER_KEY", "")
 MODEL_SCOPES = {
     "gpt": env_list("LITELLM_MODELS_GPT", "gpt-4o,gpt-4o-mini"),
     "claude": env_list("LITELLM_MODELS_CLAUDE", "claude-sonnet-4-5,claude-haiku-4-5"),
-    "all": [],  # قائمة فارغة في LiteLLM = كل النماذج
+    "all": env_list("LITELLM_MODELS_ALL", ""),  # فارغة = كل النماذج في LiteLLM
 }
 SCOPE_LABELS = {"gpt": "GPT", "claude": "Claude", "all": "كل النماذج المتاحة"}
 
@@ -66,27 +68,46 @@ AMOUNTS = [5, 10, 15, 20, 30, 50, 100]
 JEEB_ACCOUNT = "0773617"
 JEEB_NAME = "لطف اسماعيل لطف عبدالاله"
 
-# كتالوج الاشتراكات الشهرية: عدّل الأسماء والأسعار (بالدولار) كما تريد
+# كتالوج الاشتراكات الشهرية: ضع السعر بالدولار مكان None (مثال: 20.0). بدون سعر لا يمكن شراء الاشتراك
 SUB_CATALOG = {
     "1": {
         "title": "📱 تطبيق الذكاء الاصطناعي",
         "plans": [
-            ("ChatGPT Plus", 20.0),
-            ("Claude Pro", 20.0),
-            ("Gemini Advanced", 20.0),
-            ("Perplexity Pro", 20.0),
-            ("Grok", 30.0),
+            ("ChatGPT Plus", None),
+            ("Claude Pro", None),
+            ("Gemini Advanced", None),
+            ("Perplexity Pro", None),
+            ("Grok", None),
         ],
     },
     "2": {
         "title": "💻 تطبيق البرمجة والمساعد",
         "plans": [
-            ("Cursor Pro", 20.0),
-            ("GitHub Copilot", 10.0),
-            ("Claude Code", 20.0),
+            ("Cursor Pro", None),
+            ("GitHub Copilot", None),
+            ("Claude Code", None),
         ],
     },
 }
+
+DISCOUNT_PERCENT = float(os.getenv("REFERRAL_DISCOUNT_PERCENT", "10"))
+
+
+def _apply_sub_prices():
+    """أسعار الاشتراكات من متغير SUB_PRICES مثل: ChatGPT Plus=20,Claude Pro=22"""
+    prices = {}
+    for part in os.getenv("SUB_PRICES", "").split(","):
+        if "=" in part:
+            name, val = part.rsplit("=", 1)
+            try:
+                prices[name.strip().lower()] = float(val.strip())
+            except ValueError:
+                pass
+    for cat in SUB_CATALOG.values():
+        cat["plans"] = [(n, p if p else prices.get(n.lower())) for n, p in cat["plans"]]
+
+
+_apply_sub_prices()
 
 if not BOT_TOKEN:
     logger.error("المتغير BOT_TOKEN غير موجود")
@@ -136,8 +157,10 @@ async def init_db():
             ("delivered_value", "TEXT"),
             ("created_at", "TIMESTAMPTZ DEFAULT now()"),
             ("admin_notified", "BOOLEAN DEFAULT FALSE"),
+            ("discount_applied", "BOOLEAN DEFAULT FALSE"),
         ):
             await conn.execute(f"ALTER TABLE transactions ADD COLUMN IF NOT EXISTS {col} {typ}")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS ref_reward TEXT")
     logger.info("Database ready")
 
 
@@ -189,11 +212,17 @@ def retry_kb(key):
     ]])
 
 
-def payment_text(usd, yer, title=None):
+def payment_text(usd, yer, title=None, discount=False, list_yer=None):
     head = f"🔹 {title}\n" if title else ""
+    disc = (
+        f"🎁 بعد خصم الدعوة {DISCOUNT_PERCENT:g}%: **المطلوب تحويله {yer:,.0f} ريال يمني**\n"
+        if discount and list_yer
+        else ""
+    )
+    shown = list_yer if (discount and list_yer) else yer
     return (
         f"💳 **ملخص الطلب:**\n{head}"
-        f"🔹 المبلغ: **${usd:g}** (يعادل: **{yer:,.0f} ريال يمني**)\n\n"
+        f"🔹 المبلغ: **${usd:g}** (يعادل: **{shown:,.0f} ريال يمني**)\n{disc}\n"
         f"🏦 من فضلك اودع المبلغ المحدد عبر حساب جيب (تحويل إلى مشترك)\n"
         f"• **رقم الحساب:** `{JEEB_ACCOUNT}`\n"
         f"• **اسم الحساب:** `{JEEB_NAME}`\n\n"
@@ -203,6 +232,36 @@ def payment_text(usd, yer, title=None):
         f"⚠️ **تحذير هام:** نرجوا منكم إزالة خاصية إخفاء البيانات الشخصية "
         f"حتى نستطيع تأكيد العملية تلقائياً، وإلا ستتأخر أو تلغى."
     )
+
+
+def discounted(yer):
+    return float(round(yer * (1 - DISCOUNT_PERCENT / 100)))
+
+
+async def reward_available(user_id):
+    async with pool.acquire() as conn:
+        status = await conn.fetchval("SELECT ref_reward FROM users WHERE user_id=$1", user_id)
+    return status == "available"
+
+
+async def maybe_grant_referral(bot, buyer_id):
+    """أول مدعو يشتري عبر رابط شخص ما => يحصل صاحب الرابط على خصم لمرة واحدة فقط"""
+    async with pool.acquire() as conn:
+        inviter = await conn.fetchval("SELECT referred_by FROM users WHERE user_id=$1", buyer_id)
+        if not inviter or inviter == buyer_id:
+            return
+        granted = await conn.fetchval(
+            "UPDATE users SET ref_reward='available' WHERE user_id=$1 AND ref_reward IS NULL "
+            "RETURNING user_id",
+            inviter,
+        )
+    if granted:
+        await notify_user(
+            bot, inviter,
+            f"🎉 اشترى أحد المدعوين عبر رابطك! حصلت على خصم {DISCOUNT_PERCENT:g}% "
+            f"على طلبك القادم (مرة واحدة فقط).",
+            markdown=False,
+        )
 
 
 async def safe_edit(query, text, keyboard=None, parse_mode="Markdown"):
@@ -268,6 +327,17 @@ async def create_litellm_key(user_id, tx_key, scope, budget_usd):
             return body["key"]
 
 
+async def litellm_key_info(key):
+    headers = {"Authorization": f"Bearer {LITELLM_MASTER_KEY}"}
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(f"{LITELLM_URL}/key/info", params={"key": key}, headers=headers) as r:
+            body = await r.json(content_type=None)
+            if r.status != 200 or not isinstance(body, dict):
+                raise RuntimeError(f"HTTP {r.status}")
+            return body.get("info") or {}
+
+
 # =====================================================================
 #  التحقق من الرسائل (SMS)
 # =====================================================================
@@ -280,7 +350,9 @@ def evaluate(body, tx):
 
     expected = float(tx["amount_yer"])
     nums = []
-    for n in re.findall(r"\d[\d,]*(?:\.\d+)?", raw):
+    m_added = re.search(r"[اأإ]ضيف\s*([\d,]+(?:\.\d+)?)", raw)
+    num_strings = [m_added.group(1)] if m_added else re.findall(r"\d[\d,]*(?:\.\d+)?", raw)
+    for n in num_strings:
         try:
             nums.append(float(n.replace(",", "")))
         except ValueError:
@@ -395,13 +467,16 @@ async def sms_endpoint(request):
 
     data = {}
     try:
-        if request.content_type == "application/json":
-            data = await request.json()
+        raw_text = await request.text()
+        ctype = request.content_type
+        if ctype == "application/json":
+            parsed = json.loads(raw_text)
+            data = parsed if isinstance(parsed, dict) else {}
+        elif ctype == "application/x-www-form-urlencoded":
+            data = {k: v[0] for k, v in parse_qs(raw_text).items()}
         else:
-            data = dict(await request.post())
+            data = {"message": raw_text}  # نص الرسالة كما هو (text/plain)
     except Exception:
-        data = {}
-    if not isinstance(data, dict):
         data = {}
     for k in ("message", "text", "body", "content", "sms"):
         if k in request.query:
@@ -413,6 +488,7 @@ async def sms_endpoint(request):
             body = str(data[k]).strip()
             break
     sender = str(data.get("from") or data.get("sender") or data.get("address") or request.query.get("from") or "")
+    logger.info(f"SMS received: sender={sender!r} length={len(body)}")
     if not body:
         return web.json_response({"ok": False, "error": "empty"}, status=400)
     if SMS_SENDER_FILTER and SMS_SENDER_FILTER.lower() not in sender.lower():
@@ -485,6 +561,11 @@ async def fulfill(bot, tx):
     key = tx["transaction_id"]
     uid = tx["user_id"]
     kind = tx["type"]
+
+    try:
+        await maybe_grant_referral(bot, uid)
+    except Exception as e:
+        logger.error(f"referral grant error: {e}")
 
     if kind == "external_api":
         scope = tx["model"] or "all"
@@ -681,20 +762,27 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await safe_edit(query, "انتهت الجلسة، اضغط /start للبدء من جديد.", parse_mode=None)
             return
         usd = float(data.split("_")[1])
-        yer = usd * EXCHANGE_RATE
+        list_yer = usd * EXCHANGE_RATE
+        has_discount = await reward_available(user_id)
+        yer = discounted(list_yer) if has_discount else list_yer
         state["usd_amount"], state["yer_amount"] = usd, yer
+        state["list_yer"], state["discount"] = list_yer, has_discount
 
         if state["action"] == "external_api":
             state["step"] = "waiting_payment_info"
             await safe_edit(
-                query, payment_text(usd, yer, f"مفتاح API ({SCOPE_LABELS[state['model']]})")
+                query,
+                payment_text(usd, yer, f"مفتاح API ({SCOPE_LABELS[state['model']]})", has_discount, list_yer),
             )
         else:
             state["step"] = "email"
+            disc_line = (
+                f"🎁 بعد خصم الدعوة {DISCOUNT_PERCENT:g}%: **{yer:,.0f} ريال يمني**\n" if has_discount else ""
+            )
             await safe_edit(
                 query,
                 f"💳 **ملخص الطلب:**\n"
-                f"🔹 المبلغ: **${usd:g}** (يعادل: **{yer:,.0f} ريال يمني**)\n\n"
+                f"🔹 المبلغ: **${usd:g}** (يعادل: **{list_yer:,.0f} ريال يمني**)\n{disc_line}\n"
                 f"📧 من فضلك أرسل **البريد الإلكتروني** الذي تريد تسجيله في الموقع:",
             )
 
@@ -712,7 +800,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not cat:
             return
         rows = [
-            [InlineKeyboardButton(f"{name} — ${price:g}", callback_data=f"subplan_{app_no}_{i}")]
+            [InlineKeyboardButton(f"{name} — ${price:g}" if price else name, callback_data=f"subplan_{app_no}_{i}")]
             for i, (name, price) in enumerate(cat["plans"])
         ]
         rows.append(back_button("buy_sub_menu", "🔙 العودة"))
@@ -724,22 +812,77 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             name, price = SUB_CATALOG[app_no]["plans"][int(idx)]
         except (KeyError, IndexError, ValueError):
             return
-        yer = price * EXCHANGE_RATE
+        if not price:
+            await query.answer("هذا الاشتراك غير متاح حالياً", show_alert=True)
+            return
+        list_yer = price * EXCHANGE_RATE
+        has_discount = await reward_available(user_id)
+        yer = discounted(list_yer) if has_discount else list_yer
         user_states[user_id] = {
             "action": "monthly_sub", "app": app_no, "plan": name,
-            "usd_amount": price, "yer_amount": yer, "step": "waiting_payment_info",
+            "usd_amount": price, "yer_amount": yer, "list_yer": list_yer,
+            "discount": has_discount, "step": "waiting_payment_info",
         }
-        await safe_edit(query, payment_text(price, yer, f"اشتراك شهري: {name}"))
+        await safe_edit(
+            query, payment_text(price, yer, f"اشتراك شهري: {name}", has_discount, list_yer)
+        )
 
     elif data == "check_usage":
         async with pool.acquire() as conn:
             balance = await conn.fetchval("SELECT balance FROM users WHERE user_id = $1", user_id)
-        await safe_edit(query, f"📊 رصيدك الحالي: **${(balance or 0.0):.2f}**", [back_button()])
+            rows = await conn.fetch(
+                "SELECT model, delivered_value FROM transactions WHERE user_id=$1 "
+                "AND type='external_api' AND status='delivered' AND delivered_value IS NOT NULL "
+                "ORDER BY created_at DESC LIMIT 10",
+                user_id,
+            )
+        lines = ["📊 **استهلاكك ورصيدك**"]
+        if rows and LITELLM_URL and LITELLM_MASTER_KEY:
+            infos = await asyncio.gather(
+                *[litellm_key_info(r["delivered_value"]) for r in rows], return_exceptions=True
+            )
+            for r, info in zip(rows, infos):
+                k = r["delivered_value"]
+                masked = f"{k[:7]}...{k[-4:]}"
+                label = SCOPE_LABELS.get(r["model"], r["model"] or "")
+                if isinstance(info, Exception):
+                    lines.append(f"\n🔑 `{masked}` ({label})\n⚠️ تعذر جلب البيانات حالياً")
+                    continue
+                spend = float(info.get("spend") or 0)
+                max_budget = info.get("max_budget")
+                if max_budget is None:
+                    lines.append(f"\n🔑 `{masked}` ({label})\n🔥 المستهلك: ${spend:.4f}\n♾️ بدون حد للرصيد")
+                else:
+                    total = float(max_budget)
+                    left = max(total - spend, 0.0)
+                    lines.append(
+                        f"\n🔑 `{masked}` ({label})\n"
+                        f"💰 الرصيد الكلي: ${total:.2f}\n"
+                        f"🔥 المستهلك: ${spend:.4f}\n"
+                        f"✅ المتبقي: ${left:.4f}"
+                    )
+        else:
+            lines.append("\nلا توجد مفاتيح API مشتراة بعد.")
+        if balance:
+            lines.append(f"\n💰 رصيد حسابك في الموقع: ${balance:.2f}")
+        await safe_edit(query, "\n".join(lines), [back_button()])
 
     elif data == "ref_link":
         bot_username = (await context.bot.get_me()).username
         ref_link = f"https://t.me/{bot_username}?start=ref_{user_id}"
-        await safe_edit(query, f"🎁 **رابط الدعوة:**\n`{ref_link}`", [back_button()])
+        async with pool.acquire() as conn:
+            reward = await conn.fetchval("SELECT ref_reward FROM users WHERE user_id=$1", user_id)
+        status_line = {
+            "available": "🎁 لديك خصم متاح على طلبك القادم!",
+            "used": "✅ تم استخدام خصم الدعوة.",
+        }.get(reward, "⏳ لم تحصل على الخصم بعد.")
+        await safe_edit(
+            query,
+            f"🎁 **رابط الدعوة:**\n`{ref_link}`\n\n"
+            f"عندما يدخل أول شخص عبر رابطك ويشتري، تحصل على خصم {DISCOUNT_PERCENT:g}% "
+            f"على طلبك القادم (مرة واحدة فقط).\n\n{status_line}",
+            [back_button()],
+        )
 
     elif data == "support":
         await safe_edit(query, "📞 الدعم الفني: @SupportAdmin", [back_button()], parse_mode=None)
@@ -815,6 +958,12 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("تمت معالجة هذا الطلب سابقاً", show_alert=True)
             return
         await query.answer("تم الرفض")
+        if tx["discount_applied"]:
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE users SET ref_reward='available' WHERE user_id=$1 AND ref_reward='used'",
+                    tx["user_id"],
+                )
         await mark(f"❌ تم الرفض بواسطة {query.from_user.full_name}")
         await notify_user(
             bot, tx["user_id"], "❌ تم رفض طلبك. تواصل مع الدعم الفني لمزيد من التفاصيل.", markdown=False
@@ -913,7 +1062,10 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state["email"] = text
         state["step"] = "waiting_payment_info"
         await update.message.reply_text(
-            payment_text(state["usd_amount"], state["yer_amount"], "حساب في موقع Yemen AI"),
+            payment_text(
+                state["usd_amount"], state["yer_amount"], "حساب في موقع Yemen AI",
+                state.get("discount", False), state.get("list_yer"),
+            ),
             parse_mode="Markdown",
         )
 
@@ -934,17 +1086,40 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
 
         tx_key = hashlib.md5(ascii_digits(tx_number).lower().encode()).hexdigest()
+
+        discount_used = False
+        if state.get("discount"):
+            async with pool.acquire() as conn:
+                got = await conn.fetchval(
+                    "UPDATE users SET ref_reward='used' WHERE user_id=$1 AND ref_reward='available' "
+                    "RETURNING user_id",
+                    user_id,
+                )
+            if not got:
+                user_states.pop(user_id, None)
+                await update.message.reply_text(
+                    "⚠️ الخصم لم يعد متاحاً (استُخدم في طلب آخر). ابدأ الطلب من جديد عبر /start."
+                )
+                return
+            discount_used = True
+
         try:
             async with pool.acquire() as conn:
                 await conn.execute(
                     "INSERT INTO transactions (transaction_id, user_id, amount_yer, amount_usd, type, "
-                    "status, payment_info, email, model, plan, phone, sender_name, tx_number) "
-                    "VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,$10,$11,$12)",
+                    "status, payment_info, email, model, plan, phone, sender_name, tx_number, discount_applied) "
+                    "VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,$10,$11,$12,$13)",
                     tx_key, user_id, state["yer_amount"], state["usd_amount"], state["action"],
                     text, state.get("email"), state.get("model"), state.get("plan"),
-                    phone, sender_name, tx_number,
+                    phone, sender_name, tx_number, discount_used,
                 )
         except asyncpg.UniqueViolationError:
+            if discount_used:
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE users SET ref_reward='available' WHERE user_id=$1 AND ref_reward='used'",
+                        user_id,
+                    )
             await update.message.reply_text(
                 "❌ **خطأ أمني:** رقم العملية هذا تم استخدامه مسبقاً! لا يمكن تكرار العمليات.",
                 parse_mode="Markdown",
