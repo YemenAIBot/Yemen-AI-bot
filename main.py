@@ -1,10 +1,14 @@
+import asyncio
 import hashlib
+import hmac
 import logging
 import os
 import re
 import sys
 
+import aiohttp
 import asyncpg
+from aiohttp import web
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -17,81 +21,146 @@ from telegram.ext import (
     filters,
 )
 
-# ----------------- الإعدادات -----------------
+# =====================================================================
+#  الإعدادات (كلها من Railway Variables)
+# =====================================================================
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# كل القيم الحساسة من متغيرات Railway (Variables) وليس من الكود
+
+def env_list(name, default):
+    return [m.strip() for m in os.getenv(name, default).split(",") if m.strip()]
+
+
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", "0"))
 
-if not BOT_TOKEN:
-    logger.error("المتغير BOT_TOKEN غير موجود في Railway Variables")
-    sys.exit(1)
-if not DATABASE_URL:
-    logger.error("المتغير DATABASE_URL غير موجود في Railway Variables")
-    sys.exit(1)
+# LiteLLM
+LITELLM_URL = os.getenv("LITELLM_URL", "").rstrip("/")  # للاتصال من البوت
+LITELLM_PUBLIC_URL = (os.getenv("LITELLM_PUBLIC_URL") or LITELLM_URL).rstrip("/")  # يظهر للعميل
+LITELLM_MASTER_KEY = os.getenv("LITELLM_MASTER_KEY", "")
 
-EXCHANGE_RATE = 535.0
+# أسماء النماذج يجب أن تطابق model_name الموجودة في إعدادات LiteLLM عندك
+MODEL_SCOPES = {
+    "gpt": env_list("LITELLM_MODELS_GPT", "gpt-4o,gpt-4o-mini"),
+    "claude": env_list("LITELLM_MODELS_CLAUDE", "claude-sonnet-4-5,claude-haiku-4-5"),
+    "all": [],  # قائمة فارغة في LiteLLM = كل النماذج
+}
+SCOPE_LABELS = {"gpt": "GPT", "claude": "Claude", "all": "كل النماذج المتاحة"}
+
+# SMS
+SMS_SECRET = os.getenv("SMS_WEBHOOK_SECRET", "")
+SMS_SENDER_FILTER = os.getenv("SMS_SENDER_FILTER", "")  # اختياري: جزء من اسم/رقم مرسل الرسالة
+AMOUNT_TOLERANCE = float(os.getenv("AMOUNT_TOLERANCE_YER", "1"))
+
+EXCHANGE_RATE = float(os.getenv("EXCHANGE_RATE", "535"))
+# نسبة الرصيد الفعلي الذي يوضع في المفتاح من المبلغ المدفوع (0.7 = 70%). ضعها 1 لإعطاء المبلغ كاملاً
+PROFIT_MARGIN_RATIO = float(os.getenv("PROFIT_MARGIN_RATIO", "0.7"))
+
 AMOUNTS = [5, 10, 15, 20, 30, 50, 100]
 
 JEEB_ACCOUNT = "0773617"
 JEEB_NAME = "لطف اسماعيل لطف عبدالاله"
 
-pool = None  # asyncpg pool
-user_states = {}
+# كتالوج الاشتراكات الشهرية: عدّل الأسماء والأسعار (بالدولار) كما تريد
+SUB_CATALOG = {
+    "1": {
+        "title": "📱 تطبيق الذكاء الاصطناعي",
+        "plans": [
+            ("ChatGPT Plus", 20.0),
+            ("Claude Pro", 20.0),
+            ("Gemini Advanced", 20.0),
+            ("Perplexity Pro", 20.0),
+            ("Grok", 30.0),
+        ],
+    },
+    "2": {
+        "title": "💻 تطبيق البرمجة والمساعد",
+        "plans": [
+            ("Cursor Pro", 20.0),
+            ("GitHub Copilot", 10.0),
+            ("Claude Code", 20.0),
+        ],
+    },
+}
 
+if not BOT_TOKEN:
+    logger.error("المتغير BOT_TOKEN غير موجود")
+    sys.exit(1)
+if not DATABASE_URL:
+    logger.error("المتغير DATABASE_URL غير موجود")
+    sys.exit(1)
+if not ADMIN_GROUP_ID:
+    logger.warning("ADMIN_GROUP_ID غير مضبوط: لن تصل إشعارات للإدارة")
+if not (LITELLM_URL and LITELLM_MASTER_KEY):
+    logger.warning("LITELLM_URL / LITELLM_MASTER_KEY غير مضبوطة: لن تُنشأ مفاتيح API")
+if not SMS_SECRET:
+    logger.warning("SMS_WEBHOOK_SECRET غير مضبوط: استقبال الرسائل معطل")
 
-# ----------------- قاعدة البيانات -----------------
-async def init_db(app: Application):
+pool = None
+user_states = {}   # خطوات العميل
+admin_states = {}  # خطوات الإدارة (انتظار إيميل)
+
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+# =====================================================================
+#  قاعدة البيانات
+# =====================================================================
+async def init_db():
     global pool
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
     async with pool.acquire() as conn:
         await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                user_id BIGINT PRIMARY KEY,
-                username TEXT,
-                email TEXT,
-                balance FLOAT DEFAULT 0.0,
-                referred_by BIGINT
-            )
-            """
+            """CREATE TABLE IF NOT EXISTS users (
+                user_id BIGINT PRIMARY KEY, username TEXT, email TEXT,
+                balance FLOAT DEFAULT 0.0, referred_by BIGINT)"""
         )
         await conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS transactions (
-                transaction_id TEXT PRIMARY KEY,
-                user_id BIGINT,
-                amount_yer FLOAT,
-                amount_usd FLOAT,
-                type TEXT,
-                status TEXT
-            )
-            """
+            """CREATE TABLE IF NOT EXISTS transactions (
+                transaction_id TEXT PRIMARY KEY, user_id BIGINT,
+                amount_yer FLOAT, amount_usd FLOAT, type TEXT, status TEXT)"""
         )
-        for col in ("payment_info", "email", "details"):
-            await conn.execute(f"ALTER TABLE transactions ADD COLUMN IF NOT EXISTS {col} TEXT")
+        await conn.execute(
+            """CREATE TABLE IF NOT EXISTS sms_inbox (
+                id BIGSERIAL PRIMARY KEY, sender TEXT, body TEXT,
+                used BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT now())"""
+        )
+        for col, typ in (
+            ("payment_info", "TEXT"), ("email", "TEXT"), ("details", "TEXT"),
+            ("model", "TEXT"), ("plan", "TEXT"), ("phone", "TEXT"),
+            ("sender_name", "TEXT"), ("tx_number", "TEXT"), ("sms_id", "BIGINT"),
+            ("delivered_value", "TEXT"),
+            ("created_at", "TIMESTAMPTZ DEFAULT now()"),
+            ("admin_notified", "BOOLEAN DEFAULT FALSE"),
+        ):
+            await conn.execute(f"ALTER TABLE transactions ADD COLUMN IF NOT EXISTS {col} {typ}")
     logger.info("Database ready")
 
 
-async def close_db(app: Application):
-    if pool:
-        await pool.close()
+# =====================================================================
+#  أدوات مساعدة
+# =====================================================================
+DIGIT_MAP = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+AR_NORM = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ة": "ه", "ى": "ي", "ؤ": "و", "ئ": "ي"})
 
 
-# ----------------- أدوات مساعدة -----------------
-async def safe_edit(query, text, keyboard=None, parse_mode="Markdown"):
-    markup = InlineKeyboardMarkup(keyboard) if keyboard else None
-    try:
-        await query.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
-    except BadRequest as e:
-        if "not modified" not in str(e).lower():
-            logger.error(f"edit_text failed: {e}")
+def ascii_digits(s):
+    return (s or "").translate(DIGIT_MAP)
+
+
+def only_digits(s):
+    return re.sub(r"\D", "", ascii_digits(s))
+
+
+def norm_text(s):
+    s = (s or "").translate(AR_NORM).lower()
+    s = re.sub(r"[\u064B-\u0652\u0640]", "", s)
+    s = re.sub(r"[^\w\s]", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def back_button(target="back_to_start", label="🔙 العودة للقائمة الرئيسية"):
@@ -101,33 +170,402 @@ def back_button(target="back_to_start", label="🔙 العودة للقائمة 
 def amounts_keyboard(back_target):
     rows = []
     for i in range(0, len(AMOUNTS), 2):
-        rows.append(
-            [InlineKeyboardButton(f"{a}$", callback_data=f"amount_{a}") for a in AMOUNTS[i:i + 2]]
-        )
+        rows.append([InlineKeyboardButton(f"{a}$", callback_data=f"amount_{a}") for a in AMOUNTS[i:i + 2]])
     rows.append(back_button(back_target, "🔙 العودة"))
     return rows
 
 
-def payment_text(usd, yer):
+def review_kb(key):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ تأكيد يدوي", callback_data=f"adm_ok|{key}"),
+        InlineKeyboardButton("❌ رفض", callback_data=f"adm_no|{key}"),
+    ]])
+
+
+def retry_kb(key):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🔁 إعادة المحاولة", callback_data=f"adm_ok|{key}"),
+        InlineKeyboardButton("❌ رفض", callback_data=f"adm_no|{key}"),
+    ]])
+
+
+def payment_text(usd, yer, title=None):
+    head = f"🔹 {title}\n" if title else ""
     return (
-        f"💳 **ملخص الطلب:**\n"
-        f"🔹 الرصيد المختار: **${usd:g}** (يعادل: **{yer:,.0f} ريال يمني**)\n\n"
+        f"💳 **ملخص الطلب:**\n{head}"
+        f"🔹 المبلغ: **${usd:g}** (يعادل: **{yer:,.0f} ريال يمني**)\n\n"
         f"🏦 من فضلك اودع المبلغ المحدد عبر حساب جيب (تحويل إلى مشترك)\n"
         f"• **رقم الحساب:** `{JEEB_ACCOUNT}`\n"
         f"• **اسم الحساب:** `{JEEB_NAME}`\n\n"
         f"📝 **مطلوب لتأكيد الطلب:**\n"
-        f"أرسل الآن تفاصيل التحويل في رسالة واحدة بالصيغة الآتية:\n"
+        f"بعد التحويل أرسل في رسالة واحدة وبالصيغة الآتية:\n"
         f"*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*\n\n"
         f"⚠️ **تحذير هام:** نرجوا منكم إزالة خاصية إخفاء البيانات الشخصية "
-        f"حتى نستطيع تأكيد العملية أو أن العملية ستتأخر أو تلغى."
+        f"حتى نستطيع تأكيد العملية تلقائياً، وإلا ستتأخر أو تلغى."
     )
 
 
-# ----------------- /start -----------------
+async def safe_edit(query, text, keyboard=None, parse_mode="Markdown"):
+    markup = InlineKeyboardMarkup(keyboard) if keyboard else None
+    try:
+        await query.message.edit_text(text, reply_markup=markup, parse_mode=parse_mode)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            logger.error(f"edit_text failed: {e}")
+
+
+async def notify_user(bot, user_id, text, markdown=True, markup=None):
+    try:
+        await bot.send_message(
+            user_id, text, parse_mode="Markdown" if markdown else None, reply_markup=markup
+        )
+        return True
+    except Exception as e:
+        logger.error(f"notify_user failed ({user_id}): {e}")
+        return False
+
+
+async def notify_admin(bot, text, markup=None):
+    if not ADMIN_GROUP_ID:
+        return False
+    try:
+        await bot.send_message(ADMIN_GROUP_ID, text, reply_markup=markup)
+        return True
+    except Exception as e:
+        logger.error(f"notify_admin failed: {e}")
+        return False
+
+
+def tx_summary(tx):
+    return (
+        f"🆔 {tx['transaction_id'][:8]} | 👤 {tx['user_id']}\n"
+        f"📦 {tx['type']} {tx['plan'] or tx['model'] or ''}\n"
+        f"💵 ${tx['amount_usd']:g} = {tx['amount_yer']:,.0f} ريال\n"
+        f"📧 {tx['email'] or '-'}\n"
+        f"🧾 المودع: {tx['sender_name']} | هاتف: {tx['phone']} | عملية: {tx['tx_number']}"
+    )
+
+
+# =====================================================================
+#  LiteLLM
+# =====================================================================
+async def create_litellm_key(user_id, tx_key, scope, budget_usd):
+    if not (LITELLM_URL and LITELLM_MASTER_KEY):
+        raise RuntimeError("LITELLM_URL أو LITELLM_MASTER_KEY غير مضبوط")
+    payload = {
+        "models": MODEL_SCOPES.get(scope, []),
+        "max_budget": round(budget_usd, 4),
+        "key_alias": f"tg-{user_id}-{tx_key[:8]}",
+        "metadata": {"telegram_user_id": user_id, "tx": tx_key},
+    }
+    headers = {"Authorization": f"Bearer {LITELLM_MASTER_KEY}"}
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(f"{LITELLM_URL}/key/generate", json=payload, headers=headers) as r:
+            body = await r.json(content_type=None)
+            if r.status != 200 or not isinstance(body, dict) or "key" not in body:
+                raise RuntimeError(f"HTTP {r.status}: {str(body)[:300]}")
+            return body["key"]
+
+
+# =====================================================================
+#  التحقق من الرسائل (SMS)
+# =====================================================================
+def evaluate(body, tx):
+    """يرجع: match (تطابق كامل) | review (رقم العملية موجود لكن بيانات أخرى لا تطابق) | none"""
+    raw = ascii_digits(body)
+
+    ref = ascii_digits(tx["tx_number"] or "").strip().lower()
+    ref_ok = len(ref) >= 5 and ref in raw.lower()
+
+    expected = float(tx["amount_yer"])
+    nums = []
+    for n in re.findall(r"\d[\d,]*(?:\.\d+)?", raw):
+        try:
+            nums.append(float(n.replace(",", "")))
+        except ValueError:
+            pass
+    amount_ok = any(abs(n - expected) <= AMOUNT_TOLERANCE for n in nums)
+
+    phone9 = (tx["phone"] or "")[-9:]
+    phone_ok = bool(phone9) and phone9 in only_digits(raw)
+
+    tokens = [t for t in norm_text(tx["sender_name"]).split() if len(t) >= 2]
+    body_n = norm_text(raw)
+    name_ok = bool(tokens) and sum(1 for t in tokens if t in body_n) / len(tokens) >= 0.5
+
+    if (ref_ok and amount_ok and (phone_ok or name_ok)) or (amount_ok and phone_ok and name_ok):
+        return "match"
+    if ref_ok:
+        return "review"
+    return "none"
+
+
+class _Skip(Exception):
+    pass
+
+
+async def confirm_tx(bot, tx_key, sms_id):
+    """تأكيد عملية بشكل ذري ثم تنفيذ الطلب"""
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                tx = await conn.fetchrow(
+                    "UPDATE transactions SET status='paid', sms_id=$2 "
+                    "WHERE transaction_id=$1 AND status='pending' RETURNING *",
+                    tx_key, sms_id,
+                )
+                if not tx:
+                    raise _Skip()
+                used = await conn.fetchval(
+                    "UPDATE sms_inbox SET used=TRUE WHERE id=$1 AND used=FALSE RETURNING id", sms_id
+                )
+                if not used:
+                    raise _Skip()
+    except _Skip:
+        return False
+    await fulfill(bot, tx)
+    return True
+
+
+async def flag_review(bot, tx, sms_body):
+    async with pool.acquire() as conn:
+        updated = await conn.fetchval(
+            "UPDATE transactions SET status='review' "
+            "WHERE transaction_id=$1 AND status='pending' RETURNING transaction_id",
+            tx["transaction_id"],
+        )
+    if not updated:
+        return
+    await notify_admin(
+        bot,
+        f"⚠️ طلب يحتاج مراجعة يدوية (رقم العملية وُجد لكن بيانات أخرى لا تطابق)\n\n"
+        f"{tx_summary(tx)}\n\n📩 نص الرسالة:\n{sms_body[:500]}",
+        review_kb(tx["transaction_id"]),
+    )
+    await notify_user(bot, tx["user_id"], "🔎 طلبك قيد المراجعة من الإدارة وسيتم تأكيده قريباً.", markdown=False)
+
+
+async def try_match_tx(bot, tx_key):
+    """يبحث عن رسالة SMS تطابق طلباً معيناً"""
+    async with pool.acquire() as conn:
+        tx = await conn.fetchrow(
+            "SELECT * FROM transactions WHERE transaction_id=$1 AND status='pending'", tx_key
+        )
+        if not tx:
+            return "none"
+        smss = await conn.fetch(
+            "SELECT id, body FROM sms_inbox WHERE used=FALSE "
+            "AND created_at > now() - interval '3 days' ORDER BY id DESC LIMIT 300"
+        )
+    review_body = None
+    for s in smss:
+        res = evaluate(s["body"], tx)
+        if res == "match":
+            return "matched" if await confirm_tx(bot, tx_key, s["id"]) else "none"
+        if res == "review" and review_body is None:
+            review_body = s["body"]
+    if review_body is not None:
+        await flag_review(bot, tx, review_body)
+        return "review"
+    return "none"
+
+
+async def match_new_sms(bot, sms_id, body):
+    """عند وصول رسالة جديدة: طابقها مع الطلبات المعلقة"""
+    async with pool.acquire() as conn:
+        txs = await conn.fetch(
+            "SELECT * FROM transactions WHERE status='pending' "
+            "AND created_at > now() - interval '3 days' ORDER BY created_at"
+        )
+    for tx in txs:
+        res = evaluate(body, tx)
+        if res == "match":
+            if await confirm_tx(bot, tx["transaction_id"], sms_id):
+                return
+        elif res == "review":
+            await flag_review(bot, tx, body)
+            return
+
+
+async def sms_endpoint(request):
+    secret = request.headers.get("X-Secret") or request.query.get("key") or ""
+    if not SMS_SECRET or not hmac.compare_digest(secret.encode(), SMS_SECRET.encode()):
+        return web.Response(status=401, text="unauthorized")
+
+    data = {}
+    try:
+        if request.content_type == "application/json":
+            data = await request.json()
+        else:
+            data = dict(await request.post())
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    for k in ("message", "text", "body", "content", "sms"):
+        if k in request.query:
+            data.setdefault(k, request.query[k])
+
+    body = ""
+    for k in ("message", "text", "body", "content", "sms"):
+        if data.get(k):
+            body = str(data[k]).strip()
+            break
+    sender = str(data.get("from") or data.get("sender") or data.get("address") or request.query.get("from") or "")
+    if not body:
+        return web.json_response({"ok": False, "error": "empty"}, status=400)
+    if SMS_SENDER_FILTER and SMS_SENDER_FILTER.lower() not in sender.lower():
+        return web.json_response({"ok": True, "ignored": True})
+
+    async with pool.acquire() as conn:
+        dup = await conn.fetchval(
+            "SELECT id FROM sms_inbox WHERE body=$1 AND created_at > now() - interval '60 seconds'", body
+        )
+        if dup:
+            return web.json_response({"ok": True, "duplicate": True})
+        sms_id = await conn.fetchval(
+            "INSERT INTO sms_inbox (sender, body) VALUES ($1, $2) RETURNING id", sender, body
+        )
+    try:
+        await match_new_sms(request.app["tg"].bot, sms_id, body)
+    except Exception as e:
+        logger.error(f"match_new_sms error: {e}", exc_info=True)
+    return web.json_response({"ok": True})
+
+
+async def health(request):
+    return web.Response(text="ok")
+
+
+async def start_web(app: Application):
+    web_app = web.Application()
+    web_app["tg"] = app
+    web_app.router.add_post("/sms", sms_endpoint)
+    web_app.router.add_get("/", health)
+    runner = web.AppRunner(web_app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080")))
+    await site.start()
+    app.bot_data["web_runner"] = runner
+    logger.info("SMS webhook listening")
+
+
+async def watcher(bot):
+    """ينبه الإدارة للطلبات التي لم تُطابق خلال 15 دقيقة"""
+    while True:
+        try:
+            await asyncio.sleep(120)
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT * FROM transactions WHERE status='pending' AND admin_notified=FALSE "
+                    "AND created_at < now() - interval '15 minutes'"
+                )
+                for tx in rows:
+                    await conn.execute(
+                        "UPDATE transactions SET admin_notified=TRUE WHERE transaction_id=$1",
+                        tx["transaction_id"],
+                    )
+            for tx in rows:
+                await notify_admin(
+                    bot,
+                    f"⏳ طلب لم تصل له رسالة تأكيد بعد 15 دقيقة\n\n{tx_summary(tx)}",
+                    review_kb(tx["transaction_id"]),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"watcher error: {e}")
+
+
+# =====================================================================
+#  تنفيذ الطلبات بعد تأكيد الدفع
+# =====================================================================
+async def fulfill(bot, tx):
+    key = tx["transaction_id"]
+    uid = tx["user_id"]
+    kind = tx["type"]
+
+    if kind == "external_api":
+        scope = tx["model"] or "all"
+        budget = float(tx["amount_usd"]) * PROFIT_MARGIN_RATIO
+        try:
+            api_key = await create_litellm_key(uid, key, scope, budget)
+        except Exception as e:
+            logger.error(f"LiteLLM error: {e}")
+            async with pool.acquire() as conn:
+                await conn.execute("UPDATE transactions SET status='failed' WHERE transaction_id=$1", key)
+            await notify_admin(
+                bot, f"❌ فشل إنشاء مفتاح LiteLLM\n\n{tx_summary(tx)}\n\nالخطأ: {e}", retry_kb(key)
+            )
+            await notify_user(
+                bot, uid, "✅ تم تأكيد دفعك، ويجري تجهيز مفتاحك وسيصلك خلال وقت قصير.", markdown=False
+            )
+            return
+
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE transactions SET status='delivered', delivered_value=$2 WHERE transaction_id=$1",
+                key, api_key,
+            )
+        text = (
+            "✅ *تم تأكيد الدفع وتجهيز مفتاحك!*\n\n"
+            f"🔗 *الرابط (Base URL):*\n`{LITELLM_PUBLIC_URL}/v1`\n\n"
+            f"🔑 *مفتاح API:*\n`{api_key}`\n\n"
+            f"💰 *الرصيد:* ${budget:.2f}\n"
+            f"🤖 *النماذج:* {SCOPE_LABELS.get(scope, scope)}\n\n"
+            "📱 في Chatbox أو Cherry Studio اختر مزوداً من نوع *OpenAI Compatible* "
+            "وضع الرابط والمفتاح أعلاه.\n"
+            "⚠️ لا تشارك مفتاحك مع أحد."
+        )
+        sent = await notify_user(bot, uid, text)
+        if sent:
+            await notify_admin(bot, f"✅ تم تسليم مفتاح API تلقائياً\n\n{tx_summary(tx)}")
+        else:
+            await notify_admin(
+                bot,
+                f"⚠️ تم إنشاء المفتاح لكن تعذر إرساله للعميل (ربما حظر البوت). أرسله يدوياً:\n\n"
+                f"{tx_summary(tx)}\n\nالرابط: {LITELLM_PUBLIC_URL}/v1\nالمفتاح: {api_key}",
+            )
+
+    elif kind == "monthly_sub":
+        await notify_user(
+            bot, uid,
+            f"✅ تم تأكيد الدفع لاشتراك ({tx['plan']}).\nجاري تجهيز اشتراكك وسيصلك الإيميل قريباً.",
+            markdown=False,
+        )
+        await notify_admin(
+            bot,
+            f"📦 اشتراك مدفوع بانتظار الإيميل\n\n{tx_summary(tx)}\n\n"
+            f"اضغط الزر ثم أرسل إيميل الاشتراك.",
+            InlineKeyboardMarkup([[InlineKeyboardButton("📧 تزويد الإيميل", callback_data=f"adm_mail|{key}")]]),
+        )
+
+    elif kind == "website_account":
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO users (user_id, email, balance) VALUES ($1, $2, $3) "
+                "ON CONFLICT (user_id) DO UPDATE SET balance = users.balance + $3, email = $2",
+                uid, tx["email"], float(tx["amount_usd"]),
+            )
+            await conn.execute("UPDATE transactions SET status='delivered' WHERE transaction_id=$1", key)
+        await notify_user(
+            bot, uid,
+            f"✅ تم تأكيد الدفع وإضافة ${float(tx['amount_usd']):g} إلى رصيدك.\nسيتم تجهيز حسابك على البريد: {tx['email']}",
+            markdown=False,
+        )
+        await notify_admin(bot, f"🌐 حساب موقع مدفوع، جهّز الحساب للإيميل التالي:\n\n{tx_summary(tx)}")
+
+
+# =====================================================================
+#  /start و /id
+# =====================================================================
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
     if update.message:
+        if update.effective_chat.type != "private":
+            return
         referred_by = None
         if context.args and context.args[0].startswith("ref_"):
             try:
@@ -170,15 +608,24 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.error(f"start edit failed: {e}")
 
 
-# ----------------- الأزرار -----------------
+async def chat_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"Chat ID: {update.effective_chat.id}")
+
+
+# =====================================================================
+#  أزرار العميل
+# =====================================================================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
     user_id = query.from_user.id
 
-    # قرارات الإدارة
-    if data.startswith(("adm_ok|", "adm_no|")):
-        await admin_decision(update, context)
+    if data.startswith("adm_"):
+        await admin_callback(update, context)
+        return
+
+    if data.startswith("recheck|"):
+        await user_recheck(update, context)
         return
 
     await query.answer()
@@ -207,7 +654,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data.startswith("model_"):
-        user_states[user_id] = {"action": "external_api", "model": data.split("_", 1)[1]}
+        scope = data.split("_", 1)[1]
+        if scope not in MODEL_SCOPES:
+            return
+        user_states[user_id] = {"action": "external_api", "model": scope}
         await safe_edit(
             query,
             f"💵 **اختر رصيد الشحن المطلوب للمفتاح:**\n"
@@ -225,30 +675,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             amounts_keyboard("buy_api_menu"),
         )
 
-    elif data == "buy_sub_menu":
-        await safe_edit(
-            query,
-            "🗓️ **اختر التطبيق المراد الاشتراك به شهرياً:**",
-            [
-                [InlineKeyboardButton("📱 تطبيق الذكاء الاصطناعي (1)", callback_data="sub_app_1")],
-                [InlineKeyboardButton("💻 تطبيق البرمجة والمساعد (2)", callback_data="sub_app_2")],
-                back_button(),
-            ],
-        )
-
-    elif data.startswith("sub_app_"):
-        app_no = data.split("_")[2]
-        user_states[user_id] = {"action": "monthly_sub", "app": app_no}
-        await safe_edit(
-            query,
-            f"🗓️ لقد اخترت الاشتراك في التطبيق رقم ({app_no}).\n\n💵 اختر المبلغ:",
-            amounts_keyboard("buy_sub_menu"),
-        )
-
     elif data.startswith("amount_"):
         state = user_states.get(user_id)
-        if not state:
-            await safe_edit(query, "انتهت الجلسة، اضغط /start للبدء من جديد.")
+        if not state or state.get("action") not in ("external_api", "website_account"):
+            await safe_edit(query, "انتهت الجلسة، اضغط /start للبدء من جديد.", parse_mode=None)
             return
         usd = float(data.split("_")[1])
         yer = usd * EXCHANGE_RATE
@@ -256,15 +686,50 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if state["action"] == "external_api":
             state["step"] = "waiting_payment_info"
-            await safe_edit(query, payment_text(usd, yer))
+            await safe_edit(
+                query, payment_text(usd, yer, f"مفتاح API ({SCOPE_LABELS[state['model']]})")
+            )
         else:
             state["step"] = "email"
             await safe_edit(
                 query,
                 f"💳 **ملخص الطلب:**\n"
-                f"🔹 المبلغ المختار: **${usd:g}** (يعادل: **{yer:,.0f} ريال يمني**)\n\n"
-                f"📧 من فضلك أرسل **البريد الإلكتروني** الخاص بك:",
+                f"🔹 المبلغ: **${usd:g}** (يعادل: **{yer:,.0f} ريال يمني**)\n\n"
+                f"📧 من فضلك أرسل **البريد الإلكتروني** الذي تريد تسجيله في الموقع:",
             )
+
+    elif data == "buy_sub_menu":
+        rows = [
+            [InlineKeyboardButton(cat["title"], callback_data=f"sub_app_{key}")]
+            for key, cat in SUB_CATALOG.items()
+        ]
+        rows.append(back_button())
+        await safe_edit(query, "🗓️ **اختر التطبيق المراد الاشتراك به شهرياً:**", rows)
+
+    elif data.startswith("sub_app_"):
+        app_no = data.split("_")[2]
+        cat = SUB_CATALOG.get(app_no)
+        if not cat:
+            return
+        rows = [
+            [InlineKeyboardButton(f"{name} — ${price:g}", callback_data=f"subplan_{app_no}_{i}")]
+            for i, (name, price) in enumerate(cat["plans"])
+        ]
+        rows.append(back_button("buy_sub_menu", "🔙 العودة"))
+        await safe_edit(query, f"{cat['title']}\n\n🤖 **اختر الخدمة التي تريد الاشتراك فيها:**", rows)
+
+    elif data.startswith("subplan_"):
+        _, app_no, idx = data.split("_")
+        try:
+            name, price = SUB_CATALOG[app_no]["plans"][int(idx)]
+        except (KeyError, IndexError, ValueError):
+            return
+        yer = price * EXCHANGE_RATE
+        user_states[user_id] = {
+            "action": "monthly_sub", "app": app_no, "plan": name,
+            "usd_amount": price, "yer_amount": yer, "step": "waiting_payment_info",
+        }
+        await safe_edit(query, payment_text(price, yer, f"اشتراك شهري: {name}"))
 
     elif data == "check_usage":
         async with pool.acquire() as conn:
@@ -284,12 +749,154 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await start(update, context)
 
 
-# ----------------- الرسائل النصية -----------------
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+async def user_recheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    tx_key = query.data.split("|", 1)[1]
+    async with pool.acquire() as conn:
+        tx = await conn.fetchrow("SELECT user_id, status FROM transactions WHERE transaction_id=$1", tx_key)
+    if not tx or tx["user_id"] != query.from_user.id:
+        await query.answer("الطلب غير موجود", show_alert=True)
+        return
+    if tx["status"] in ("paid", "delivered"):
+        await query.answer("✅ تم تأكيد طلبك مسبقاً", show_alert=True)
+        return
+    if tx["status"] == "review":
+        await query.answer("🔎 طلبك قيد المراجعة من الإدارة", show_alert=True)
+        return
+    res = await try_match_tx(context.bot, tx_key)
+    if res == "matched":
+        await query.answer("✅ تم التحقق من التحويل", show_alert=True)
+    elif res == "review":
+        await query.answer("🔎 طلبك قيد المراجعة من الإدارة", show_alert=True)
+    else:
+        await query.answer("⏳ لم تصل رسالة التحويل بعد، حاول بعد دقائق", show_alert=True)
+
+
+# =====================================================================
+#  أزرار الإدارة
+# =====================================================================
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if query.message.chat.id != ADMIN_GROUP_ID:
+        await query.answer("غير مصرح", show_alert=True)
+        return
+
+    action, tx_key = query.data.split("|", 1)
+    bot = context.bot
+
+    async def mark(extra):
+        try:
+            await query.message.edit_text((query.message.text or "") + "\n\n" + extra)
+        except BadRequest as e:
+            logger.error(f"admin edit failed: {e}")
+
+    if action == "adm_ok":
+        async with pool.acquire() as conn:
+            tx = await conn.fetchrow(
+                "UPDATE transactions SET status='paid' WHERE transaction_id=$1 "
+                "AND status IN ('pending','review','failed') RETURNING *",
+                tx_key,
+            )
+        if not tx:
+            await query.answer("تمت معالجة هذا الطلب سابقاً", show_alert=True)
+            return
+        await query.answer("جاري التنفيذ")
+        await mark(f"✅ تم التأكيد يدوياً بواسطة {query.from_user.full_name}")
+        await fulfill(bot, tx)
+
+    elif action == "adm_no":
+        async with pool.acquire() as conn:
+            tx = await conn.fetchrow(
+                "UPDATE transactions SET status='rejected' WHERE transaction_id=$1 "
+                "AND status IN ('pending','review','failed') RETURNING *",
+                tx_key,
+            )
+        if not tx:
+            await query.answer("تمت معالجة هذا الطلب سابقاً", show_alert=True)
+            return
+        await query.answer("تم الرفض")
+        await mark(f"❌ تم الرفض بواسطة {query.from_user.full_name}")
+        await notify_user(
+            bot, tx["user_id"], "❌ تم رفض طلبك. تواصل مع الدعم الفني لمزيد من التفاصيل.", markdown=False
+        )
+
+    elif action == "adm_mail":
+        async with pool.acquire() as conn:
+            ok = await conn.fetchval(
+                "SELECT transaction_id FROM transactions WHERE transaction_id=$1 AND status='paid' "
+                "AND type='monthly_sub'",
+                tx_key,
+            )
+        if not ok:
+            await query.answer("الطلب غير جاهز أو تم تسليمه", show_alert=True)
+            return
+        admin_states[query.from_user.id] = tx_key
+        await query.answer()
+        await query.message.reply_text(
+            f"✉️ {query.from_user.full_name}: أرسل الآن إيميل الاشتراك للطلب {tx_key[:8]} في رسالة واحدة."
+        )
+
+    elif action == "adm_send":
+        async with pool.acquire() as conn:
+            tx = await conn.fetchrow(
+                "UPDATE transactions SET status='delivered' WHERE transaction_id=$1 "
+                "AND status='paid' AND delivered_value IS NOT NULL RETURNING *",
+                tx_key,
+            )
+        if not tx:
+            await query.answer("لا يوجد إيميل أو تم التسليم مسبقاً", show_alert=True)
+            return
+        await query.answer("تم الإرسال")
+        sent = await notify_user(
+            bot, tx["user_id"],
+            f"🎉 *تم تجهيز اشتراكك ({tx['plan']})!*\n\n"
+            f"📧 *الإيميل:* `{tx['delivered_value']}`\n\n"
+            "استخدم هذا الإيميل لتسجيل الدخول/التفعيل. للمساعدة تواصل مع الدعم الفني.",
+        )
+        await mark("✅ تم إرسال الإيميل للعميل" if sent else "⚠️ تعذر إرسال الرسالة للعميل، أرسله يدوياً")
+
+
+# =====================================================================
+#  الرسائل النصية
+# =====================================================================
+async def admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    admin_id = update.effective_user.id
+    tx_key = admin_states.get(admin_id)
+    if not tx_key:
+        return
+    text = (update.message.text or "").strip()
+    if not EMAIL_RE.match(text):
+        await update.message.reply_text("❌ الإيميل غير صحيح، أعد إرساله.")
+        return
+    async with pool.acquire() as conn:
+        ok = await conn.fetchval(
+            "UPDATE transactions SET delivered_value=$2 WHERE transaction_id=$1 AND status='paid' "
+            "RETURNING transaction_id",
+            tx_key, text,
+        )
+    admin_states.pop(admin_id, None)
+    if not ok:
+        await update.message.reply_text("الطلب غير جاهز أو تم تسليمه.")
+        return
+    await update.message.reply_text(
+        f"📧 الإيميل: {text}\nللطلب: {tx_key[:8]}\n\nهل ترسله للعميل؟",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ موافق", callback_data=f"adm_send|{tx_key}"),
+            InlineKeyboardButton("✏️ تغيير", callback_data=f"adm_mail|{tx_key}"),
+        ]]),
+    )
 
 
 async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.effective_user.id
+    chat = update.effective_chat
+    if ADMIN_GROUP_ID and chat.id == ADMIN_GROUP_ID:
+        await admin_text(update, context)
+        return
+    if chat.type != "private":
+        return
+
+    user = update.effective_user
+    user_id = user.id
     text = (update.message.text or "").strip()
     state = user_states.get(user_id)
 
@@ -306,7 +913,8 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         state["email"] = text
         state["step"] = "waiting_payment_info"
         await update.message.reply_text(
-            payment_text(state["usd_amount"], state["yer_amount"]), parse_mode="Markdown"
+            payment_text(state["usd_amount"], state["yer_amount"], "حساب في موقع Yemen AI"),
+            parse_mode="Markdown",
         )
 
     elif step == "waiting_payment_info":
@@ -316,133 +924,83 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "❌ الصيغة غير صحيحة. أرسل: اسم المودع، رقم هاتف المودع، رقم عملية التحويل"
             )
             return
-        state["payment_info"] = text
-        state["tx_number"] = parts[-1]
-        state["step"] = "waiting_photo"
-        await update.message.reply_text(
-            "📸 ممتاز! الآن قم بإرسال **صورة إيصال التحويل** كصورة لتأكيد الطلب نهائياً.",
-            parse_mode="Markdown",
-        )
+        sender_name, phone_raw, tx_number = parts[0], parts[1], parts[-1]
+        phone = only_digits(phone_raw)[-9:]
+        if len(phone) < 9:
+            await update.message.reply_text("❌ رقم الهاتف غير صحيح (يجب أن يكون 9 أرقام على الأقل).")
+            return
+        if len(tx_number) < 5:
+            await update.message.reply_text("❌ رقم عملية التحويل غير صحيح.")
+            return
 
-    elif step == "waiting_photo":
-        await update.message.reply_text("📸 أرسل صورة الإيصال (كصورة وليس كملف).")
-
-
-# ----------------- صور الإيصالات -----------------
-async def handle_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    state = user_states.get(user.id)
-    if not state or state.get("step") != "waiting_photo":
-        await update.message.reply_text("يرجى البدء من القائمة الرئيسية أولاً عبر /start")
-        return
-
-    tx_key = hashlib.md5(state["tx_number"].lower().encode()).hexdigest()
-    details = f"app={state.get('app')} model={state.get('model')}"
-
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO transactions (transaction_id, user_id, amount_yer, amount_usd, type, "
-                "status, payment_info, email, details) VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8)",
-                tx_key, user.id, state["yer_amount"], state["usd_amount"], state["action"],
-                state["payment_info"], state.get("email"), details,
-            )
-    except asyncpg.UniqueViolationError:
-        await update.message.reply_text(
-            "❌ **خطأ أمني:** رقم العملية هذا تم استخدامه مسبقاً! لا يمكن تكرار الإيصالات.",
-            parse_mode="Markdown",
-        )
-        return
-
-    # إرسال للإدارة
-    if ADMIN_GROUP_ID:
-        caption = (
-            f"🆕 طلب جديد\n"
-            f"👤 {user.full_name} (@{user.username}) | ID: {user.id}\n"
-            f"📦 النوع: {state['action']} {details}\n"
-            f"💵 ${state['usd_amount']:g} = {state['yer_amount']:,.0f} ريال\n"
-            f"📧 {state.get('email', '-')}\n"
-            f"🧾 {state['payment_info']}"
-        )
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ تأكيد", callback_data=f"adm_ok|{tx_key}"),
-            InlineKeyboardButton("❌ رفض", callback_data=f"adm_no|{tx_key}"),
-        ]])
+        tx_key = hashlib.md5(ascii_digits(tx_number).lower().encode()).hexdigest()
         try:
-            await context.bot.send_photo(
-                ADMIN_GROUP_ID, update.message.photo[-1].file_id, caption=caption, reply_markup=kb
-            )
-        except Exception as e:
-            logger.error(f"Failed to notify admin group: {e}")
-
-    user_states.pop(user.id, None)
-    await update.message.reply_text("✅ تم استلام طلبك، وسيتم مراجعته وتأكيده من الإدارة قريباً.")
-
-
-# ----------------- قرار الإدارة -----------------
-async def admin_decision(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if query.message.chat.id != ADMIN_GROUP_ID:
-        await query.answer("غير مصرح", show_alert=True)
-        return
-
-    action, tx_key = query.data.split("|", 1)
-    approve = action == "adm_ok"
-
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            tx = await conn.fetchrow(
-                "SELECT * FROM transactions WHERE transaction_id = $1 FOR UPDATE", tx_key
-            )
-            if not tx or tx["status"] != "pending":
-                await query.answer("تمت معالجة هذا الطلب سابقاً", show_alert=True)
-                return
-            await conn.execute(
-                "UPDATE transactions SET status = $1 WHERE transaction_id = $2",
-                "approved" if approve else "rejected", tx_key,
-            )
-            # رصيد الحساب في الموقع فقط يُضاف تلقائياً
-            if approve and tx["type"] == "website_account":
+            async with pool.acquire() as conn:
                 await conn.execute(
-                    "INSERT INTO users (user_id, balance) VALUES ($1, $2) "
-                    "ON CONFLICT (user_id) DO UPDATE SET balance = users.balance + $2",
-                    tx["user_id"], tx["amount_usd"],
+                    "INSERT INTO transactions (transaction_id, user_id, amount_yer, amount_usd, type, "
+                    "status, payment_info, email, model, plan, phone, sender_name, tx_number) "
+                    "VALUES ($1,$2,$3,$4,$5,'pending',$6,$7,$8,$9,$10,$11,$12)",
+                    tx_key, user_id, state["yer_amount"], state["usd_amount"], state["action"],
+                    text, state.get("email"), state.get("model"), state.get("plan"),
+                    phone, sender_name, tx_number,
                 )
+        except asyncpg.UniqueViolationError:
+            await update.message.reply_text(
+                "❌ **خطأ أمني:** رقم العملية هذا تم استخدامه مسبقاً! لا يمكن تكرار العمليات.",
+                parse_mode="Markdown",
+            )
+            return
 
-    await query.answer("تم")
-    try:
-        await query.message.edit_caption(
-            (query.message.caption or "") + ("\n\n✅ تم التأكيد" if approve else "\n\n❌ تم الرفض")
+        user_states.pop(user_id, None)
+        await update.message.reply_text(
+            "⏳ جاري التحقق من التحويل تلقائياً...\nإذا تأخر التأكيد اضغط الزر بعد دقائق.",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("🔄 تحقق الآن", callback_data=f"recheck|{tx_key}")]]
+            ),
         )
-    except BadRequest as e:
-        logger.error(f"edit_caption failed: {e}")
+        try:
+            await try_match_tx(context.bot, tx_key)
+        except Exception as e:
+            logger.error(f"try_match_tx error: {e}", exc_info=True)
 
-    try:
-        msg = (
-            "✅ تم تأكيد الدفع. ستصلك تفاصيل طلبك من الإدارة قريباً."
-            if approve
-            else "❌ تم رفض طلبك. تواصل مع الدعم الفني لمزيد من التفاصيل."
+
+async def handle_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_chat.type == "private":
+        await update.message.reply_text(
+            "لا حاجة لإرسال صورة، يتم التحقق من التحويل تلقائياً بعد إرسال بيانات التحويل نصاً."
         )
-        await context.bot.send_message(tx["user_id"], msg)
-    except Exception as e:
-        logger.error(f"notify user failed: {e}")
 
 
-# ----------------- الأخطاء والتشغيل -----------------
+# =====================================================================
+#  التشغيل
+# =====================================================================
+async def on_startup(app: Application):
+    await init_db()
+    await start_web(app)
+    app.bot_data["watcher"] = asyncio.create_task(watcher(app.bot))
+
+
+async def on_shutdown(app: Application):
+    task = app.bot_data.get("watcher")
+    if task:
+        task.cancel()
+    runner = app.bot_data.get("web_runner")
+    if runner:
+        await runner.cleanup()
+    if pool:
+        await pool.close()
+
+
 async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Unhandled error", exc_info=context.error)
-
-
-async def chat_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"Chat ID: {update.effective_chat.id}")
 
 
 def main():
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
-        .post_init(init_db)
-        .post_shutdown(close_db)
+        .post_init(on_startup)
+        .post_shutdown(on_shutdown)
         .build()
     )
     app.add_handler(CommandHandler("start", start))
