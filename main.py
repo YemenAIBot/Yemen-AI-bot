@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import sys
+import time
 from urllib.parse import parse_qs
 
 import aiohttp
@@ -53,6 +54,20 @@ MODEL_SCOPES = {
     "all": env_list("LITELLM_MODELS_ALL", ""),  # فارغة = كل النماذج في LiteLLM
 }
 SCOPE_LABELS = {"gpt": "GPT", "claude": "Claude", "all": "كل النماذج المتاحة"}
+HIDDEN_MODELS = {m.lower() for m in env_list("LITELLM_HIDE_MODELS", "")}  # نماذج لا تريد عرضها للعملاء
+
+
+def scope_models(scope):
+    """m:<اسم النموذج> = نموذج محدد، وإلا مجموعة من MODEL_SCOPES"""
+    if scope and scope.startswith("m:"):
+        return [scope[2:]]
+    return MODEL_SCOPES.get(scope, [])
+
+
+def scope_label(scope):
+    if scope and scope.startswith("m:"):
+        return scope[2:]
+    return SCOPE_LABELS.get(scope, scope or "")
 
 # SMS
 SMS_SECRET = os.getenv("SMS_WEBHOOK_SECRET", "")
@@ -65,8 +80,8 @@ PROFIT_MARGIN_RATIO = float(os.getenv("PROFIT_MARGIN_RATIO", "0.7"))
 
 AMOUNTS = [5, 10, 15, 20, 30, 50, 100]
 
-JEEB_ACCOUNT = "0773617"
-JEEB_NAME = "لطف اسماعيل لطف عبدالاله"
+JEEB_ACCOUNT = os.getenv("JEEB_ACCOUNT", "0773617")
+JEEB_NAME_DISPLAY = os.getenv("JEEB_NAME_DISPLAY", "ل** ا****** ل** ع*******")
 
 # كتالوج الاشتراكات الشهرية: ضع السعر بالدولار مكان None (مثال: 20.0). بدون سعر لا يمكن شراء الاشتراك
 SUB_CATALOG = {
@@ -150,6 +165,9 @@ async def init_db():
                 id BIGSERIAL PRIMARY KEY, sender TEXT, body TEXT,
                 used BOOLEAN DEFAULT FALSE, created_at TIMESTAMPTZ DEFAULT now())"""
         )
+        await conn.execute(
+            "CREATE TABLE IF NOT EXISTS plan_prices (plan_name TEXT PRIMARY KEY, price FLOAT)"
+        )
         for col, typ in (
             ("payment_info", "TEXT"), ("email", "TEXT"), ("details", "TEXT"),
             ("model", "TEXT"), ("plan", "TEXT"), ("phone", "TEXT"),
@@ -212,25 +230,31 @@ def retry_kb(key):
     ]])
 
 
+def md_escape(text):
+    return re.sub(r"([_*`\[])", r"\\\1", str(text))
+
+
 def payment_text(usd, yer, title=None, discount=False, list_yer=None):
-    head = f"🔹 {title}\n" if title else ""
+    head = f"📦 {md_escape(title)}\n" if title else ""
+    shown = list_yer if (discount and list_yer) else yer
+    amount_line = f"💵 المبلغ: *${usd:g}* (يعادل {shown:,.0f} ريال يمني)\n"
     disc = (
-        f"🎁 بعد خصم الدعوة {DISCOUNT_PERCENT:g}%: **المطلوب تحويله {yer:,.0f} ريال يمني**\n"
+        f"🎁 بعد خصم الدعوة {DISCOUNT_PERCENT:g}%: *{yer:,.0f} ريال يمني*\n"
         if discount and list_yer
         else ""
     )
-    shown = list_yer if (discount and list_yer) else yer
     return (
-        f"💳 **ملخص الطلب:**\n{head}"
-        f"🔹 المبلغ: **${usd:g}** (يعادل: **{shown:,.0f} ريال يمني**)\n{disc}\n"
-        f"🏦 من فضلك اودع المبلغ المحدد عبر حساب جيب (تحويل إلى مشترك)\n"
-        f"• **رقم الحساب:** `{JEEB_ACCOUNT}`\n"
-        f"• **اسم الحساب:** `{JEEB_NAME}`\n\n"
-        f"📝 **مطلوب لتأكيد الطلب:**\n"
-        f"بعد التحويل أرسل في رسالة واحدة وبالصيغة الآتية:\n"
-        f"*(اسم المودع، رقم هاتف المودع، رقم عملية التحويل)*\n\n"
-        f"⚠️ **تحذير هام:** نرجوا منكم إزالة خاصية إخفاء البيانات الشخصية "
-        f"حتى نستطيع تأكيد العملية تلقائياً، وإلا ستتأخر أو تلغى."
+        f"💳 *ملخص الطلب*\n{head}{amount_line}{disc}\n"
+        f"🏦 *بيانات التحويل* (جيب - تحويل إلى مشترك)\n"
+        f"• رقم الحساب: `{JEEB_ACCOUNT}`\n"
+        f"• اسم الحساب: `{JEEB_NAME_DISPLAY}`\n\n"
+        f"📝 *بعد التحويل أرسل في رسالة واحدة (كل بيان في سطر):*\n"
+        f"اسم المودع\n"
+        f"رقم المودع\n"
+        f"رقم عملية التحويل\n\n"
+        f"⚠️ *تنبيه هام:* يرجى إيقاف خاصية إخفاء البيانات الشخصية في تطبيق جيب قبل التحويل، "
+        f"حتى يظهر اسمك ورقمك في رسالة التأكيد ونتمكن من التحقق من العملية تلقائياً. "
+        f"وإلا فقد يتأخر تأكيد طلبك أو يُلغى."
     )
 
 
@@ -312,7 +336,7 @@ async def create_litellm_key(user_id, tx_key, scope, budget_usd):
     if not (LITELLM_URL and LITELLM_MASTER_KEY):
         raise RuntimeError("LITELLM_URL أو LITELLM_MASTER_KEY غير مضبوط")
     payload = {
-        "models": MODEL_SCOPES.get(scope, []),
+        "models": scope_models(scope),
         "max_budget": round(budget_usd, 4),
         "key_alias": f"tg-{user_id}-{tx_key[:8]}",
         "metadata": {"telegram_user_id": user_id, "tx": tx_key},
@@ -336,6 +360,87 @@ async def litellm_key_info(key):
             if r.status != 200 or not isinstance(body, dict):
                 raise RuntimeError(f"HTTP {r.status}")
             return body.get("info") or {}
+
+
+_models_cache = {"t": 0.0, "models": []}
+
+
+async def get_litellm_models():
+    now = time.time()
+    if _models_cache["models"] and now - _models_cache["t"] < 300:
+        return _models_cache["models"]
+    if not (LITELLM_URL and LITELLM_MASTER_KEY):
+        raise RuntimeError("LiteLLM غير مضبوط")
+    headers = {"Authorization": f"Bearer {LITELLM_MASTER_KEY}"}
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(f"{LITELLM_URL}/v1/models", headers=headers) as r:
+            body = await r.json(content_type=None)
+            if r.status != 200 or not isinstance(body, dict):
+                raise RuntimeError(f"HTTP {r.status}")
+    models = []
+    for m in body.get("data", []):
+        mid = m.get("id") if isinstance(m, dict) else None
+        if not mid or "*" in mid or mid.lower() in HIDDEN_MODELS or mid in models:
+            continue
+        models.append(mid)
+    _models_cache.update(t=now, models=models)
+    return models
+
+
+def model_icon(name):
+    n = name.lower()
+    if "gpt" in n or n.startswith(("o1", "o3", "o4")):
+        return "🟢"
+    if "claude" in n:
+        return "🟣"
+    if "gemini" in n:
+        return "🔵"
+    return "🤖"
+
+
+MODELS_PER_PAGE = 8
+
+
+async def show_models(query, user_id, page=0):
+    state = user_states.setdefault(user_id, {})
+    state.setdefault("action", "external_api")
+    try:
+        models = await get_litellm_models()
+    except Exception as e:
+        logger.error(f"get_litellm_models failed: {e}")
+        models = []
+    if not models:  # احتياطي: الخيارات الثلاثة القديمة
+        await safe_edit(
+            query,
+            "🤖 *اختر نوع النموذج المفضل لمفتاحك:*",
+            [
+                [InlineKeyboardButton("🟢 نموذج GPT (شامل وسريع)", callback_data="model_gpt")],
+                [InlineKeyboardButton("🟣 نموذج Claude (ذكي للمهام المعقدة)", callback_data="model_claude")],
+                [InlineKeyboardButton("🌐 كل النماذج المتاحة", callback_data="model_all")],
+                back_button("buy_api_menu", "🔙 العودة"),
+            ],
+        )
+        return
+    state["models_list"] = models
+    pages = (len(models) + MODELS_PER_PAGE - 1) // MODELS_PER_PAGE
+    page = max(0, min(page, pages - 1))
+    rows = [[InlineKeyboardButton("🌐 كل النماذج المتاحة", callback_data="model_all")]]
+    for i in range(page * MODELS_PER_PAGE, min((page + 1) * MODELS_PER_PAGE, len(models))):
+        rows.append([InlineKeyboardButton(f"{model_icon(models[i])} {models[i]}", callback_data=f"mdl_{i}")])
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton("◀️ السابق", callback_data=f"mpg_{page - 1}"))
+    if page < pages - 1:
+        nav.append(InlineKeyboardButton("التالي ▶️", callback_data=f"mpg_{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append(back_button("buy_api_menu", "🔙 العودة"))
+    await safe_edit(
+        query,
+        f"🤖 *اختر النموذج الذي تريد مفتاحاً له:*\n(صفحة {page + 1} من {pages})",
+        rows,
+    )
 
 
 # =====================================================================
@@ -594,7 +699,7 @@ async def fulfill(bot, tx):
             f"🔗 *الرابط (Base URL):*\n`{LITELLM_PUBLIC_URL}/v1`\n\n"
             f"🔑 *مفتاح API:*\n`{api_key}`\n\n"
             f"💰 *الرصيد:* ${budget:.2f}\n"
-            f"🤖 *النماذج:* {SCOPE_LABELS.get(scope, scope)}\n\n"
+            f"🤖 *النماذج:* {md_escape(scope_label(scope))}\n\n"
             "📱 في Chatbox أو Cherry Studio اختر مزوداً من نوع *OpenAI Compatible* "
             "وضع الرابط والمفتاح أعلاه.\n"
             "⚠️ لا تشارك مفتاحك مع أحد."
@@ -636,6 +741,79 @@ async def fulfill(bot, tx):
             markdown=False,
         )
         await notify_admin(bot, f"🌐 حساب موقع مدفوع، جهّز الحساب للإيميل التالي:\n\n{tx_summary(tx)}")
+
+
+# =====================================================================
+#  أسعار الاشتراكات (تُعدَّل من قروب الإدارة بالأوامر)
+# =====================================================================
+async def load_sub_catalog():
+    async with pool.acquire() as conn:
+        rows = await conn.fetch("SELECT plan_name, price FROM plan_prices")
+    db = {r["plan_name"]: r["price"] for r in rows}
+    result = {}
+    for app_key, cat in SUB_CATALOG.items():
+        result[app_key] = {
+            "title": cat["title"],
+            "plans": [(n, db.get(n.lower()) or p) for n, p in cat["plans"]],
+        }
+    return result
+
+
+def flat_plans():
+    out = []
+    for cat in SUB_CATALOG.values():
+        for name, _ in cat["plans"]:
+            out.append(name)
+    return out
+
+
+async def prices_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not ADMIN_GROUP_ID or update.effective_chat.id != ADMIN_GROUP_ID:
+        return
+    catalog = await load_sub_catalog()
+    lines = ["💲 أسعار الاشتراكات الشهرية", ""]
+    n = 1
+    for cat in catalog.values():
+        lines.append(cat["title"])
+        for name, price in cat["plans"]:
+            lines.append(f"{n}. {name} — " + (f"${price:g}" if price else "غير محدد"))
+            n += 1
+        lines.append("")
+    lines.append("لتغيير سعر: /setprice رقم_الاشتراك السعر")
+    lines.append("مثال: /setprice 1 20")
+    lines.append("لإزالة السعر: /setprice 1 0")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def setprice_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not ADMIN_GROUP_ID or update.effective_chat.id != ADMIN_GROUP_ID:
+        return
+    usage = "الصيغة: /setprice رقم_الاشتراك السعر\nمثال: /setprice 1 20\nولمعرفة الأرقام اكتب /prices"
+    args = [ascii_digits(a) for a in (context.args or [])]
+    if len(args) != 2:
+        await update.message.reply_text(usage)
+        return
+    plans = flat_plans()
+    try:
+        num = int(args[0])
+        price = float(args[1])
+        if num < 1:
+            raise IndexError
+        name = plans[num - 1]
+    except (ValueError, IndexError):
+        await update.message.reply_text("❌ رقم الاشتراك أو السعر غير صحيح.\n" + usage)
+        return
+    async with pool.acquire() as conn:
+        if price <= 0:
+            await conn.execute("DELETE FROM plan_prices WHERE plan_name=$1", name.lower())
+            await update.message.reply_text(f"🗑️ تمت إزالة سعر {name}")
+        else:
+            await conn.execute(
+                "INSERT INTO plan_prices (plan_name, price) VALUES ($1, $2) "
+                "ON CONFLICT (plan_name) DO UPDATE SET price = $2",
+                name.lower(), price,
+            )
+            await update.message.reply_text(f"✅ تم ضبط سعر {name} إلى ${price:g}")
 
 
 # =====================================================================
@@ -723,21 +901,28 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "api_external":
-        await safe_edit(
-            query,
-            "🤖 **اختر نوع النموذج (Model Scope) المفضل لمفتاحك:**",
-            [
-                [InlineKeyboardButton("🟢 نموذج GPT (شامل وسريع)", callback_data="model_gpt")],
-                [InlineKeyboardButton("🟣 نموذج Claude (ذكي للمهام المعقدة)", callback_data="model_claude")],
-                [InlineKeyboardButton("🌐 كل النماذج المتاحة (Global)", callback_data="model_all")],
-                back_button("buy_api_menu", "🔙 العودة"),
-            ],
-        )
+        user_states[user_id] = {"action": "external_api"}
+        await show_models(query, user_id, 0)
 
-    elif data.startswith("model_"):
-        scope = data.split("_", 1)[1]
-        if scope not in MODEL_SCOPES:
+    elif data.startswith("mpg_"):
+        try:
+            page = int(data[4:])
+        except ValueError:
             return
+        await show_models(query, user_id, page)
+
+    elif data.startswith("model_") or data.startswith("mdl_"):
+        if data.startswith("mdl_"):
+            models = (user_states.get(user_id) or {}).get("models_list") or []
+            try:
+                scope = f"m:{models[int(data[4:])]}"
+            except (ValueError, IndexError):
+                await safe_edit(query, "انتهت الجلسة، اضغط /start للبدء من جديد.", parse_mode=None)
+                return
+        else:
+            scope = data.split("_", 1)[1]
+            if scope not in MODEL_SCOPES:
+                return
         user_states[user_id] = {"action": "external_api", "model": scope}
         await safe_edit(
             query,
@@ -758,7 +943,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("amount_"):
         state = user_states.get(user_id)
-        if not state or state.get("action") not in ("external_api", "website_account"):
+        if (
+            not state
+            or state.get("action") not in ("external_api", "website_account")
+            or (state.get("action") == "external_api" and "model" not in state)
+        ):
             await safe_edit(query, "انتهت الجلسة، اضغط /start للبدء من جديد.", parse_mode=None)
             return
         usd = float(data.split("_")[1])
@@ -772,7 +961,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             state["step"] = "waiting_payment_info"
             await safe_edit(
                 query,
-                payment_text(usd, yer, f"مفتاح API ({SCOPE_LABELS[state['model']]})", has_discount, list_yer),
+                payment_text(usd, yer, f"مفتاح API ({scope_label(state['model'])})", has_discount, list_yer),
             )
         else:
             state["step"] = "email"
@@ -796,7 +985,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("sub_app_"):
         app_no = data.split("_")[2]
-        cat = SUB_CATALOG.get(app_no)
+        cat = (await load_sub_catalog()).get(app_no)
         if not cat:
             return
         rows = [
@@ -809,7 +998,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data.startswith("subplan_"):
         _, app_no, idx = data.split("_")
         try:
-            name, price = SUB_CATALOG[app_no]["plans"][int(idx)]
+            name, price = (await load_sub_catalog())[app_no]["plans"][int(idx)]
         except (KeyError, IndexError, ValueError):
             return
         if not price:
@@ -844,7 +1033,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             for r, info in zip(rows, infos):
                 k = r["delivered_value"]
                 masked = f"{k[:7]}...{k[-4:]}"
-                label = SCOPE_LABELS.get(r["model"], r["model"] or "")
+                label = md_escape(scope_label(r["model"]))
                 if isinstance(info, Exception):
                     lines.append(f"\n🔑 `{masked}` ({label})\n⚠️ تعذر جلب البيانات حالياً")
                     continue
@@ -1073,7 +1262,7 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = [p.strip() for p in re.split(r"[،,\n]", text) if p.strip()]
         if len(parts) < 3:
             await update.message.reply_text(
-                "❌ الصيغة غير صحيحة. أرسل: اسم المودع، رقم هاتف المودع، رقم عملية التحويل"
+                "❌ الصيغة غير صحيحة. أرسل ثلاثة أسطر في رسالة واحدة:\nاسم المودع\nرقم المودع\nرقم عملية التحويل"
             )
             return
         sender_name, phone_raw, tx_number = parts[0], parts[1], parts[-1]
@@ -1180,6 +1369,8 @@ def main():
     )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("id", chat_id))
+    app.add_handler(CommandHandler("prices", prices_cmd))
+    app.add_handler(CommandHandler("setprice", setprice_cmd))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_messages))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photos))
