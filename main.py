@@ -3469,11 +3469,13 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_messages))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photos))
     app.add_error_handler(on_error)
+    
 try:
     import extras
     extras.setup(app, globals())
 except Exception as e:
     logger.error(f"extras failed: {e}")
+    
     logger.info(f"Bot is running... version {BOT_VERSION}")
     app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
 
