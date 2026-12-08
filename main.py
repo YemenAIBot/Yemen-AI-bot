@@ -16,7 +16,13 @@ from urllib.parse import parse_qs, unquote_plus
 import aiohttp
 import asyncpg
 from aiohttp import web
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     Application,
@@ -28,7 +34,7 @@ from telegram.ext import (
     filters,
 )
 
-BOT_VERSION = "2026-12-07-v11"
+BOT_VERSION = "2026-12-08-v12"
 
 # =====================================================================
 #  اللوجات
@@ -94,10 +100,20 @@ def normalize_url(u):
 #  القيمة الافتراضية: من متغير Railway إن وُجد، وإلا القيمة المكتوبة هنا
 # =====================================================================
 DEFAULT_WELCOME = (
-    "مرحباً بك يا {name} في منصة Yemen AI 🤖\n\n"
-    "منصتك المتكاملة للحصول على مفاتيح واجهات البرمجة، الاشتراكات الشهرية، "
-    "وحزم الذكاء الاصطناعي بسهولة ويسر.\n\n"
-    "اختر ما يناسب احتياجك من القائمة أدناه:"
+    "أهلاً بك يا {name} في Yemen AI 🤖\n\n"
+    "منصتك لخدمات الذكاء الاصطناعي بالدفع بالريال اليمني عبر جيب، بدون الحاجة لبطاقات دولية.\n\n"
+    "✨ ماذا نقدّم لك؟\n"
+    "🔑 مفتاح API لنماذج GPT وClaude وGemini وغيرها، تستخدمه في تطبيقات مثل Chatbox وCherry Studio.\n"
+    "🗓️ اشتراكات شهرية في تطبيقات الذكاء الاصطناعي وبرامج مايكروسوفت.\n"
+    "🌐 حساب في موقع Yemen AI مع رصيد جاهز.\n"
+    "📊 متابعة رصيدك واستهلاكك في أي وقت.\n"
+    "🎁 خصم {discount}% على طلبك القادم عند دعوة صديق يشتري عبر رابطك.\n\n"
+    "🚀 مميزاتنا:\n"
+    "• تحقق تلقائي من تحويل جيب وتسليم المفتاح تلقائياً بعد التأكيد.\n"
+    "• تختار النموذج والمبلغ الذي يناسبك.\n"
+    "• رصيد واضح بالكريدت تتابعه بنفسك.\n"
+    "• دعم فني جاهز لمساعدتك.\n\n"
+    "اختر ما يناسبك من القائمة أدناه 👇"
 )
 
 SETTING_SPECS = {
@@ -188,7 +204,7 @@ SETTING_SPECS = {
     },
     "welcome_text": {
         "type": "text", "default": DEFAULT_WELCOME, "maxlen": 3000,
-        "cmd": "setwelcome", "desc": "رسالة الترحيب. اكتب {name} مكان اسم العميل",
+        "cmd": "setwelcome", "desc": "رسالة الترحيب. اكتب {name} مكان اسم العميل و{discount} مكان نسبة الخصم",
         "hint": "/setwelcome مرحباً {name} ...",
     },
 }
@@ -624,6 +640,59 @@ def retry_kb(key):
         InlineKeyboardButton("🔁 إعادة المحاولة", callback_data=f"adm_ok|{key}"),
         InlineKeyboardButton("❌ رفض", callback_data=f"adm_no|{key}"),
     ]])
+
+
+# تطبيقات تدعم مفاتيح OpenAI Compatible (تظهر للعميل بعد التسليم)
+API_APPS = [
+    ("Chatbox", "https://chatboxai.app"),
+    ("Cherry Studio", "https://www.cherry-ai.com/download"),
+    ("LobeChat", "https://lobehub.com"),
+    ("Cline (للبرمجة في VS Code)", "https://cline.bot"),
+]
+
+API_APPS_NOTE = (
+    "\n\n📲 *تطبيقات تدعم هذا المفتاح* (اضغط الزر لفتح صفحة التحميل):\n"
+    + "\n".join(f"• {name}" for name, _ in API_APPS)
+)
+
+HOWTO_TEXT = (
+    "📖 شرح طريقة استخدام المفتاح خطوة بخطوة\n\n"
+    "1️⃣ حمّل أحد التطبيقات من أزرار رسالة التسليم (Chatbox أو Cherry Studio) وثبّته.\n\n"
+    "2️⃣ من رسالة التسليم انسخ القيمتين (اضغط على النص ينسخ):\n"
+    "• الرابط (Base URL) وينتهي بـ /v1\n"
+    "• مفتاح API\n\n"
+    "🅰️ في Chatbox:\n"
+    "• افتح الإعدادات ثم مزوّد النماذج (Model Provider)\n"
+    "• أضف مزوداً مخصصاً (Add Custom Provider)\n"
+    "• اختر نوع الواجهة: OpenAI API Compatible\n"
+    "• الصق الرابط في خانة API Host، والمفتاح في خانة API Key\n"
+    "• أضف اسم النموذج الذي اشتريت المفتاح له (مثل gpt-4o أو claude-sonnet-4-5) واحفظ\n\n"
+    "🅱️ في Cherry Studio:\n"
+    "• افتح الإعدادات ثم خدمات النماذج (Model Services)\n"
+    "• اضغط إضافة (Add) واختر نوع المزوّد OpenAI\n"
+    "• الصق المفتاح في API Key والرابط في API Address\n"
+    "• اضغط إدارة/إضافة نماذج وأضف اسم النموذج وفعّله\n\n"
+    "3️⃣ ابدأ محادثة جديدة، اختر النموذج الذي أضفته، واكتب «مرحبا» للتجربة ✅\n\n"
+    "🔎 إذا ظهر خطأ:\n"
+    "• تأكد أن الرابط ينتهي بـ /v1 وبدون مسافات في البداية أو النهاية\n"
+    "• تأكد أن المفتاح منسوخ كاملاً\n"
+    "• تأكد أن اسم النموذج مطابق تماماً لما اخترته عند الشراء\n"
+    "• راجع رصيدك من /start ثم «سجل الاستهلاك والرصيد الحالي»\n"
+    "• وإن استمرت المشكلة تواصل مع الدعم الفني من القائمة الرئيسية"
+)
+
+
+def api_delivery_kb():
+    rows, row = [], []
+    for name, url in API_APPS:
+        row.append(InlineKeyboardButton(f"📥 {name.split(' (')[0]}", url=url))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("📖 شرح طريقة الاستخدام", callback_data="howto")])  # آخر زر
+    return InlineKeyboardMarkup(rows)
 
 
 def md_escape(text):
@@ -1314,43 +1383,160 @@ async def match_new_sms(bot, sms_id, body):
     await reconcile(bot)
 
 
-async def sms_endpoint(request):
-    # السر يُقبل من الترويسة X-Secret فقط (لا يظهر في سجلات الروابط)
-    secret = request.headers.get("X-Secret") or ""
-    if not SMS_SECRET or not hmac.compare_digest(secret.encode(), SMS_SECRET.encode()):
-        return web.Response(status=401, text="unauthorized")
+# ---------------------------------------------------------------------
+#  استقبال رسائل التحويل (MacroDroid وغيره)
+#  يقبل: JSON سليم/مكسور، form، نص خام، GET، والسر من الترويسة أو الرابط
+# ---------------------------------------------------------------------
+SMS_BODY_KEYS = ("message", "text", "body", "content", "sms", "msg")
+SMS_SENDER_KEYS = ("from", "sender", "address", "number")
+_sms_stats = {
+    "ok": 0, "unauthorized": 0, "empty": 0, "ignored": 0, "duplicate": 0,
+    "last_any": None, "last_ok": None, "last_401": None,
+}
 
-    data = {}
-    raw_text = ""
-    ctype = request.content_type
-    try:
-        raw_text = await request.text()
-        if ctype == "application/json":
-            parsed = json.loads(raw_text)
-            data = parsed if isinstance(parsed, dict) else {}
-        elif ctype == "application/x-www-form-urlencoded":
-            data = {k: v[0] for k, v in parse_qs(raw_text).items()}
-    except Exception:
-        data = {}
-    for k in ("message", "text", "body", "content", "sms"):
-        if k in request.query:
-            data.setdefault(k, request.query[k])
+
+def _decode_payload(raw, charset=None):
+    for enc in ("utf-8", charset, "cp1256"):
+        if not enc:
+            continue
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _loose_json_fields(text):
+    """JSON مكسور (غالباً لأن نص الرسالة يحتوي علامات اقتباس أو أسطراً جديدة): نستخرج الحقول بالتقريب"""
+    keys = SMS_BODY_KEYS + SMS_SENDER_KEYS + ("secret",)
+    pat = re.compile(r'"(' + "|".join(keys) + r')"\s*:\s*"', re.I)
+    marks = list(pat.finditer(text))
+    out = {}
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(text)
+        seg = text[m.end():end].rstrip()
+        seg = seg.rstrip("}").rstrip().rstrip(",").rstrip()
+        if seg.endswith('"'):
+            seg = seg[:-1]
+        out[m.group(1).lower()] = seg
+    return out
+
+
+def parse_sms_payload(raw_bytes, charset, ctype, query):
+    """يرجع (data, body, sender)"""
+    text = _decode_payload(raw_bytes, charset).lstrip("\ufeff")
+    stripped = text.strip()
+    ctype = (ctype or "").lower()
+    data, structured = {}, False
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                data = {str(k).lower(): v for k, v in parsed.items()}
+                structured = True
+        except ValueError:
+            data = _loose_json_fields(stripped)
+            structured = bool(data)
+    elif "x-www-form-urlencoded" in ctype and stripped:
+        form = {k.lower(): v[0] for k, v in parse_qs(stripped, keep_blank_values=True).items()}
+        if any(k in form for k in SMS_BODY_KEYS):
+            data, structured = form, True
+    for k, v in query.items():
+        data.setdefault(str(k).lower(), v)
 
     body = ""
-    for k in ("message", "text", "body", "content", "sms"):
+    for k in SMS_BODY_KEYS:
         if data.get(k):
             body = str(data[k]).strip()
             break
-    if not body and ctype != "application/json" and raw_text.strip():
-        body = raw_text.strip()  # نص الرسالة كما هو في جسم الطلب
-        if ctype == "application/x-www-form-urlencoded" and re.search(r"%[0-9A-Fa-f]{2}", body):
+    if not body and not structured and stripped:
+        body = stripped  # نص الرسالة كما هو في جسم الطلب
+        if "x-www-form-urlencoded" in ctype and re.search(r"%[0-9A-Fa-f]{2}", body):
             body = unquote_plus(body)
-    sender = str(data.get("from") or data.get("sender") or data.get("address") or request.query.get("from") or "")
-    logger.info(f"SMS received: ctype={ctype} sender={sender!r} length={len(body)}")
+    # متغير لم يُستبدل في MacroDroid (يصل حرفياً مثل {sms_message}): ليس رسالة حقيقية
+    if re.fullmatch(r"[\[{]\s*[A-Za-z_][\w=. -]*\s*[\]}]", body or ""):
+        body = ""
+
+    sender = ""
+    for k in SMS_SENDER_KEYS:
+        if data.get(k):
+            sender = str(data[k]).strip()
+            break
+    return data, body, sender
+
+
+def _extract_secret(request, data):
+    h = request.headers
+    s = h.get("X-Secret") or h.get("X-Webhook-Secret") or h.get("X-Api-Key") or ""
+    if not s:
+        auth = h.get("Authorization", "")
+        s = auth[7:] if auth.lower().startswith("bearer ") else auth
+    if not s:
+        s = request.query.get("secret") or request.query.get("key") or ""
+    if not s:
+        s = str(data.get("secret") or "")
+    return s.strip()
+
+
+def _fmt_ts(t):
+    if not t:
+        return "-"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t + cfg("local_utc_offset") * 3600))
+
+
+def sms_stats_text():
+    s = _sms_stats
+    total = s["ok"] + s["unauthorized"] + s["empty"] + s["ignored"] + s["duplicate"]
+    lines = [
+        f"📡 الويب هوك منذ آخر تشغيل: {total} طلب | مقبول {s['ok']} | سر خاطئ/مفقود {s['unauthorized']} | "
+        f"فارغ {s['empty']} | متجاهل بالفلتر {s['ignored']} | مكرر {s['duplicate']}",
+        f"آخر طلب وصل: {_fmt_ts(s['last_any'])} | آخر طلب مقبول: {_fmt_ts(s['last_ok'])}",
+    ]
+    if not SMS_SECRET:
+        lines.append("❌ SMS_WEBHOOK_SECRET غير مضبوط في Railway: كل الطلبات تُرفض")
+    elif total == 0:
+        lines.append("⚠️ لم يصل أي طلب إلى البوت: تحقق من الرابط (https) ودومين خدمة البوت واتصال الهاتف. اكتب /webhook")
+    elif s["unauthorized"] and not s["ok"]:
+        lines.append("⚠️ الطلبات تصل لكن السر لا يطابق: راجع ترويسة X-Secret في MacroDroid. اكتب /webhook")
+    return "\n".join(lines)
+
+
+async def sms_endpoint(request):
+    try:
+        raw_bytes = await request.read()
+    except Exception:
+        raw_bytes = b""
+    data, body, sender = parse_sms_payload(
+        raw_bytes, request.charset, request.content_type, request.query
+    )
+    _sms_stats["last_any"] = time.time()
+
+    secret = _extract_secret(request, data)
+    if not SMS_SECRET or not hmac.compare_digest(secret.encode(), SMS_SECRET.encode()):
+        _sms_stats["unauthorized"] += 1
+        _sms_stats["last_401"] = time.time()
+        logger.warning(
+            f"SMS webhook 401: method={request.method} secret_given={bool(secret)} "
+            f"configured={bool(SMS_SECRET)} ctype={request.content_type!r} "
+            f"ua={request.headers.get('User-Agent', '')[:40]!r}"
+        )
+        return web.Response(status=401, text="unauthorized")
+
+    logger.info(
+        f"SMS received: method={request.method} ctype={request.content_type!r} "
+        f"sender={sender!r} length={len(body)}"
+    )
     if not body:
-        return web.json_response({"ok": False, "error": "empty"}, status=400)
+        _sms_stats["empty"] += 1
+        logger.warning(f"SMS webhook: empty body (fields received: {sorted(data)[:10]})")
+        return web.json_response(
+            {"ok": False, "error": "empty", "hint": "أرسل نص الرسالة في جسم الطلب أو في الحقل message"},
+            status=400,
+        )
     sender_filter = cfg("sms_sender_filter")
     if sender_filter and sender_filter.lower() not in sender.lower():
+        _sms_stats["ignored"] += 1
+        logger.info(f"SMS ignored by sender filter (sender={sender!r})")
         return web.json_response({"ok": True, "ignored": True})
 
     async with pool.acquire() as conn:
@@ -1358,10 +1544,13 @@ async def sms_endpoint(request):
             "SELECT id FROM sms_inbox WHERE body=$1 AND created_at > now() - interval '60 seconds'", body
         )
         if dup:
+            _sms_stats["duplicate"] += 1
             return web.json_response({"ok": True, "duplicate": True})
         sms_id = await conn.fetchval(
             "INSERT INTO sms_inbox (sender, body) VALUES ($1, $2) RETURNING id", sender, body
         )
+    _sms_stats["ok"] += 1
+    _sms_stats["last_ok"] = time.time()
     try:
         await match_new_sms(request.app["tg"].bot, sms_id, body)
     except Exception as e:
@@ -1376,9 +1565,9 @@ async def health(request):
 async def start_web(app: Application):
     web_app = web.Application()
     web_app["tg"] = app
-    web_app.router.add_post("/sms", sms_endpoint)
+    web_app.router.add_route("*", "/sms", sms_endpoint)
     web_app.router.add_get("/", health)
-    runner = web.AppRunner(web_app)
+    runner = web.AppRunner(web_app, access_log=None)  # لا تطبع السر الموجود في الرابط
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080")))
     await site.start()
@@ -1464,7 +1653,7 @@ async def fulfill(bot, tx):
             "وضع الرابط والمفتاح أعلاه.\n"
             "⚠️ لا تشارك مفتاحك مع أحد."
         )
-        sent = await notify_user(bot, uid, text)
+        sent = await notify_user(bot, uid, text + API_APPS_NOTE, markup=api_delivery_kb())
         if sent:
             await notify_admin(bot, f"✅ تم تسليم مفتاح API تلقائياً\n\n{tx_summary(tx)}")
         else:
@@ -1534,45 +1723,153 @@ async def find_tx(prefix):
         )
 
 
-@admin_only
-async def admin_help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🛠️ أوامر الإدارة\n\n"
-        "⚙️ إعدادات البوت (كل شيء يُعدَّل بالأوامر)\n"
-        "/settings — عرض كل الإعدادات وقيمها\n"
-        "/set المفتاح القيمة — تعديل أي إعداد (بدون قيمة = عرضه)\n"
-        "/resetset المفتاح — الرجوع للقيمة الافتراضية\n"
-        "اختصارات: /setrate سعر الصرف | /setcredits كريدت لكل 1$ | /setmargin نسبة الرصيد الفعلي\n"
-        "/setamounts مبالغ الشحن | /setdiscount خصم الدعوة | /setjeeb رقم الحساب | /setjeebname اسم الحساب\n"
-        "/setsupport يوزر الدعم | /setwelcome رسالة الترحيب | /maintenance on|off | /setmaintext رسالة الصيانة\n"
-        "/setalert دقائق التنبيه | /settolerance فرق المبلغ | /setsender فلتر المرسل | /setoffset فرق التوقيت\n"
-        "/seturl رابط LiteLLM | /setpublicurl الرابط الظاهر للعميل\n\n"
-        "📦 الاشتراكات الشهرية\n"
-        "/prices — عرض كل الاشتراكات وأسعارها وأرقامها\n"
+SEP = "━━━━━━━━━━━━━━━━━━"
+
+
+def _sc(key):
+    s = SETTING_SPECS[key]
+    return f"/{s['cmd']} — {s['desc']}"
+
+
+def admin_help_text():
+    groups = [
+        ("💱 الأسعار والخصم", ["exchange_rate", "credits_per_usd", "profit_ratio", "amounts", "discount_percent", "amount_tolerance"]),
+        ("🏦 الدفع والتحقق", ["jeeb_account", "jeeb_name", "pending_alert_minutes", "sms_sender_filter", "local_utc_offset"]),
+        ("🔗 LiteLLM", ["litellm_url", "litellm_public_url"]),
+        ("💬 الرسائل والصيانة", ["welcome_text", "support_username", "maintenance", "maintenance_text"]),
+    ]
+    out = [
+        "🛠️ لوحة أوامر الإدارة\n"
+        "اكتب /help أو /admin لعرضها في أي وقت، أو اضغط / لتظهر قائمة الأوامر.\n"
+        "كل أمر بدون قيمة يعرض قيمته الحالية وطريقة تعديله."
+    ]
+
+    sec = [f"{SEP}\n⚙️ 1) إعدادات البوت", "/settings — عرض كل الإعدادات وقيمها",
+           "/set المفتاح القيمة — تعديل أي إعداد",
+           "/resetset المفتاح — الرجوع للقيمة الافتراضية", ""]
+    for title, keys in groups:
+        sec.append(title)
+        sec += [_sc(k) for k in keys if SETTING_SPECS[k].get("cmd")]
+        sec.append("")
+    out.append("\n".join(sec).rstrip())
+
+    out.append(
+        f"{SEP}\n📦 2) الاشتراكات والأقسام\n"
+        "/prices — عرض الاشتراكات وأسعارها وأرقامها\n"
         "/setprice رقم السعر — تغيير السعر (0 = إخفاء الشراء)\n"
         "/addplan التصنيف الاسم | السعر — إضافة اشتراك\n"
         "/editplan رقم الاسم_الجديد — تعديل الاسم\n"
-        "/moveplan رقم التصنيف — نقل اشتراك لتصنيف آخر\n"
-        "/delplan رقم — حذف اشتراك\n"
-        "/cats — الأقسام | /addcat العنوان | /editcat رقم العنوان | /delcat رقم\n\n"
-        "🧾 المشتريات\n"
-        "/orders [الحالة] [صفحة] — كل الطلبات (pending review paid delivered failed rejected)\n"
-        "/order المعرّف — تفاصيل طلب\n"
-        "/sales — ملخص المبيعات\n"
-        "/sms [عدد] — آخر رسائل SMS المستلمة\n\n"
-        "🔑 مفاتيح API المباعة\n"
-        "/keys [صفحة | رقم_العميل] — كل المفاتيح مع الرصيد والاستهلاك والحالة\n"
-        "/key المعرّف — تفاصيل مفتاح مع أزرار الإيقاف والحذف\n"
+        "/moveplan رقم التصنيف — نقل لتصنيف آخر\n"
+        "/delplan رقم — حذف اشتراك\n\n"
+        "🗂️ الأقسام\n"
+        "/cats — عرض الأقسام\n"
+        "/addcat العنوان — إضافة قسم\n"
+        "/editcat رقم العنوان — تعديل عنوان\n"
+        "/delcat رقم — حذف قسم (يجب أن يكون فارغاً)"
+    )
+    out.append(
+        f"{SEP}\n🧾 3) الطلبات والمبيعات\n"
+        "/orders [الحالة] [صفحة] — كل الطلبات\n"
+        "   الحالات: pending review paid delivered failed rejected\n"
+        "/order المعرّف — تفاصيل طلب (أول 8 أحرف)\n"
+        "/sales — ملخص المبيعات"
+    )
+    out.append(
+        f"{SEP}\n🔑 4) مفاتيح API المباعة\n"
+        "/keys [صفحة | رقم_العميل] — المفاتيح مع الرصيد والاستهلاك\n"
+        "/key المعرّف — تفاصيل مفتاح مع أزرار التحكم\n"
         "/blockkey المعرّف — إيقاف مفتاح\n"
         "/unblockkey المعرّف — إعادة تفعيله\n"
-        "/delkey المعرّف — حذف مفتاح نهائياً\n\n"
-        "🤖 النماذج\n"
-        "/models — تحديث وعرض حالة قائمة النماذج\n"
+        "/delkey المعرّف — حذف نهائي"
+    )
+    out.append(
+        f"{SEP}\n🤖 5) النماذج\n"
+        "/models — تحديث وعرض قائمة النماذج\n"
         "/addmodel الاسم — إضافة نموذج يدوياً\n"
         "/hidemodel الاسم — إخفاء نموذج عن العملاء\n"
-        "/delmodel الاسم — إلغاء الإضافة/الإخفاء\n\n"
-        "🩺 /diag — تشخيص | /version | /id"
+        "/delmodel الاسم — إلغاء الإضافة أو الإخفاء"
     )
+    out.append(
+        f"{SEP}\n📩 6) التحقق التلقائي (MacroDroid)\n"
+        "/webhook — رابط الاستقبال وإعدادات MacroDroid وحالة الطلبات الواردة\n"
+        "/sms [عدد] — آخر الرسائل المستلمة\n"
+        "/diag — تشخيص شامل"
+    )
+    out.append(f"{SEP}\nℹ️ 7) عام\n/version — نسخة البوت\n/id — رقم هذه المحادثة\n/help — هذه القائمة")
+    return "\n\n".join(out)
+
+
+@admin_only
+async def admin_help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await reply_long(update.message, admin_help_text())
+
+
+@admin_only
+async def webhook_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    url = f"https://{domain}/sms" if domain else "https://دومين-خدمة-البوت-في-Railway/sms"
+    async with pool.acquire() as conn:
+        last = await conn.fetchrow("SELECT id, created_at, used FROM sms_inbox ORDER BY id DESC LIMIT 1")
+    lines = [
+        "📡 إعداد التحقق التلقائي (MacroDroid)",
+        "",
+        f"🔗 الرابط: {url}",
+        "السر: قيمة المتغير SMS_WEBHOOK_SECRET في Railway " + ("(مضبوط ✅)" if SMS_SECRET else "(غير مضبوط ❌)"),
+        "",
+        "ماكرو MacroDroid:",
+        "1) المشغّل: SMS Received (رسائل جيب)",
+        "2) الإجراء: HTTP Request",
+        "   • Method: POST",
+        f"   • URL: {url}  (يجب https وليس http، وإلا تضيع بيانات الطلب بالتحويل)",
+        "   • Header: X-Secret = قيمة السر",
+        "   • Content-Type: text/plain",
+        "   • Request Body: متغير نص الرسالة فقط (SMS message)",
+        "   • فعّل: Block next actions until complete",
+        "3) في إعدادات الأندرويد: اسمح لـ MacroDroid بصلاحية الرسائل وأوقف توفير البطارية عنه",
+        "",
+        "بديل إن تعذر ضبط الترويسة: ضع السر في الرابط  ...?secret=القيمة",
+        "",
+        sms_stats_text(),
+    ]
+    if last:
+        lines.append(f"آخر رسالة محفوظة: #{last['id']} | {fmt_dt(last['created_at'])} | "
+                     f"{'مستخدمة' if last['used'] else 'غير مستخدمة'}")
+    await reply_long(update.message, "\n".join(lines))
+
+
+ADMIN_MENU_BASE = [
+    ("help", "قائمة أوامر الإدارة"), ("settings", "عرض كل الإعدادات"), ("set", "تعديل أي إعداد"),
+    ("resetset", "إرجاع إعداد للافتراضي"),
+    ("prices", "الاشتراكات وأسعارها"), ("setprice", "تغيير سعر اشتراك"), ("addplan", "إضافة اشتراك"),
+    ("editplan", "تعديل اسم اشتراك"), ("moveplan", "نقل اشتراك لقسم"), ("delplan", "حذف اشتراك"),
+    ("cats", "الأقسام"), ("addcat", "إضافة قسم"), ("editcat", "تعديل قسم"), ("delcat", "حذف قسم"),
+    ("orders", "كل الطلبات"), ("order", "تفاصيل طلب"), ("sales", "ملخص المبيعات"),
+    ("keys", "مفاتيح API المباعة"), ("key", "تفاصيل مفتاح"), ("blockkey", "إيقاف مفتاح"),
+    ("unblockkey", "تفعيل مفتاح"), ("delkey", "حذف مفتاح"),
+    ("models", "قائمة النماذج"), ("addmodel", "إضافة نموذج"), ("hidemodel", "إخفاء نموذج"),
+    ("delmodel", "إلغاء إضافة أو إخفاء نموذج"),
+    ("webhook", "إعداد التحقق التلقائي MacroDroid"), ("sms", "آخر رسائل SMS"),
+    ("diag", "تشخيص البوت"), ("version", "نسخة البوت"), ("id", "رقم المحادثة"),
+]
+
+
+async def setup_admin_menu(bot):
+    """يظهر للإدارة فقط عند كتابة / في قروب الإدارة"""
+    if not ADMIN_GROUP_ID:
+        return
+    items = list(ADMIN_MENU_BASE)
+    for spec in SETTING_SPECS.values():
+        if spec.get("cmd"):
+            items.append((spec["cmd"], spec["desc"][:100]))
+    seen, cmds = set(), []
+    for name, desc in items:
+        if name not in seen:
+            seen.add(name)
+            cmds.append(BotCommand(name, desc))
+    try:
+        await bot.set_my_commands(cmds[:100], scope=BotCommandScopeChat(ADMIN_GROUP_ID))
+    except Exception as e:
+        logger.warning(f"set_my_commands failed: {e}")
 
 
 # =====================================================================
@@ -2366,6 +2663,7 @@ async def diag_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     lines.append("")
     lines.append(f"📩 عدد الرسائل المستلمة: {n_sms}")
+    lines.append(sms_stats_text())
     if last:
         lines.append(f"آخر رسالة: {fmt_dt(last['created_at'])} (مستخدمة: {'نعم' if last['used'] else 'لا'})")
         lines.append(last["body"][:150])
@@ -2419,9 +2717,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             logger.error(f"start db error: {e}")
 
-    welcome_text = cfg("welcome_text").replace("{name}", user.first_name or "")
+    welcome_text = (
+        cfg("welcome_text")
+        .replace("{name}", user.first_name or "")
+        .replace("{discount}", f"{cfg('discount_percent'):g}")
+    )
     keyboard = [
-        [InlineKeyboardButton("🛍️ شراء مفتاح API ورصيد خارجي", callback_data="buy_api_menu")],
+        [InlineKeyboardButton("🛍️ شراء مفتاح API ورصيد ذكاء اصطناعي خارجي", callback_data="buy_api_menu")],
         [InlineKeyboardButton("🗓️ شراء اشتراك شهري للتطبيقات", callback_data="buy_sub_menu")],
         [InlineKeyboardButton("📊 سجل الاستهلاك والرصيد الحالي", callback_data="check_usage")],
         [InlineKeyboardButton(f"🎁 رابط الدعوة وخصم {cfg('discount_percent'):g}%", callback_data="ref_link")],
@@ -2636,6 +2938,12 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_edit(
             query, payment_text(price, yer, f"اشتراك شهري: {plan['name']}", has_discount, list_yer)
         )
+
+    elif data == "howto":
+        try:
+            await query.message.reply_text(HOWTO_TEXT)  # رسالة جديدة كي يبقى المفتاح ظاهراً أعلاها
+        except Exception as e:
+            logger.warning(f"howto send failed: {e}")
 
     elif data == "check_usage":
         async with pool.acquire() as conn:
@@ -2992,176 +3300,4 @@ async def handle_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
                 await notify_admin(
                     context.bot,
-                    f"🚨 محاولة استخدام رقم عملية مسجّل لعميل آخر\n\n"
-                    f"المحاول: {user_id} (@{user.username or '-'})\n"
-                    f"الاسم: {sender_name} | هاتف: {phone} | عملية: {tx_number}\n"
-                    f"الطلب الأصلي: {existing['transaction_id'][:8]} للعميل {existing['user_id']} "
-                    f"({STATUS_LABELS.get(existing['status'], existing['status'])})\n"
-                    f"إن كان الأصلي مزوّراً فارفضه بـ /order {existing['transaction_id'][:8]}",
-                )
-            return
-
-        discount_used = False
-        if state.get("discount"):
-            async with pool.acquire() as conn:
-                got = await conn.fetchval(
-                    "UPDATE users SET ref_reward='used' WHERE user_id=$1 AND ref_reward='available' "
-                    "RETURNING user_id",
-                    user_id,
-                )
-            if not got:
-                user_states.pop(user_id, None)
-                await update.message.reply_text(
-                    "⚠️ الخصم لم يعد متاحاً (استُخدم في طلب آخر). ابدأ الطلب من جديد عبر /start."
-                )
-                return
-            discount_used = True
-
-        status = "review" if repeat else "pending"
-        try:
-            async with pool.acquire() as conn:
-                await conn.execute(
-                    "INSERT INTO transactions (transaction_id, user_id, amount_yer, amount_usd, type, "
-                    "status, payment_info, email, model, plan, phone, sender_name, tx_number, "
-                    "discount_applied, tx_norm, review_reason) "
-                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
-                    tx_key, user_id, state["yer_amount"], state["usd_amount"], state["action"],
-                    status, text, state.get("email"), state.get("model"), state.get("plan"),
-                    phone, sender_name, tx_number, discount_used, tx_norm,
-                    "repeat" if repeat else None,
-                )
-        except asyncpg.UniqueViolationError:
-            if discount_used:
-                async with pool.acquire() as conn:
-                    await conn.execute(
-                        "UPDATE users SET ref_reward='available' WHERE user_id=$1 AND ref_reward='used'",
-                        user_id,
-                    )
-            await update.message.reply_text(
-                "❌ رقم العملية هذا تم استخدامه مسبقاً! لا يمكن تكرار العمليات."
-            )
-            return
-
-        user_states.pop(user_id, None)
-
-        if repeat:
-            async with pool.acquire() as conn:
-                tx = await conn.fetchrow("SELECT * FROM transactions WHERE transaction_id=$1", tx_key)
-            await announce_review(context.bot, tx, "repeat")
-            return
-
-        await update.message.reply_text(
-            "⏳ جاري التحقق من التحويل تلقائياً...\nإذا تأخر التأكيد اضغط الزر بعد دقائق.",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🔄 تحقق الآن", callback_data=f"recheck|{tx_key}")]]
-            ),
-        )
-        try:
-            await try_match_tx(context.bot, tx_key)
-        except Exception as e:
-            logger.error(f"try_match_tx error: {e}", exc_info=True)
-
-
-async def handle_photos(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type == "private":
-        await update.message.reply_text(
-            "لا حاجة لإرسال صورة، يتم التحقق من التحويل تلقائياً بعد إرسال بيانات التحويل نصاً."
-        )
-
-
-# =====================================================================
-#  التشغيل
-# =====================================================================
-async def on_startup(app: Application):
-    await init_db()
-    await start_web(app)
-    app.bot_data["watcher"] = asyncio.create_task(watcher(app.bot))
-
-
-async def on_shutdown(app: Application):
-    task = app.bot_data.get("watcher")
-    if task:
-        task.cancel()
-    runner = app.bot_data.get("web_runner")
-    if runner:
-        await runner.cleanup()
-    if pool:
-        await pool.close()
-
-
-async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
-    err = context.error
-    if isinstance(err, NetworkError):  # TimedOut وغيره: مشكلة شبكة مؤقتة، لا حاجة لطباعة تتبع طويل
-        logger.warning(f"Telegram network error: {err}")
-        return
-    logger.error("Unhandled error", exc_info=err)
-
-
-def main():
-    app = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        .connect_timeout(20)
-        .read_timeout(30)
-        .write_timeout(30)
-        .pool_timeout(30)
-        .connection_pool_size(32)
-        .get_updates_connect_timeout(20)
-        .get_updates_read_timeout(40)
-        .get_updates_write_timeout(30)
-        .get_updates_pool_timeout(30)
-        .concurrent_updates(True)
-        .post_init(on_startup)
-        .post_shutdown(on_shutdown)
-        .build()
-    )
-    commands = {
-        "start": start,
-        "id": chat_id,
-        "version": version_cmd,
-        "admin": admin_help_cmd,
-        "settings": settings_cmd,
-        "set": set_cmd,
-        "resetset": resetset_cmd,
-        "cats": cats_cmd,
-        "addcat": addcat_cmd,
-        "editcat": editcat_cmd,
-        "delcat": delcat_cmd,
-        "prices": prices_cmd,
-        "setprice": setprice_cmd,
-        "addplan": addplan_cmd,
-        "editplan": editplan_cmd,
-        "moveplan": moveplan_cmd,
-        "delplan": delplan_cmd,
-        "orders": orders_cmd,
-        "order": order_cmd,
-        "sales": sales_cmd,
-        "sms": sms_cmd,
-        "keys": keys_cmd,
-        "key": key_cmd,
-        "blockkey": blockkey_cmd,
-        "unblockkey": unblockkey_cmd,
-        "delkey": delkey_cmd,
-        "models": models_cmd,
-        "addmodel": addmodel_cmd,
-        "hidemodel": hidemodel_cmd,
-        "delmodel": delmodel_cmd,
-        "diag": diag_cmd,
-    }
-    for name, fn in commands.items():
-        app.add_handler(CommandHandler(name, fn))
-    # الأوامر المختصرة للإعدادات (/setrate, /setcredits, /maintenance ...)
-    for key, spec in SETTING_SPECS.items():
-        if spec.get("cmd"):
-            app.add_handler(CommandHandler(spec["cmd"], make_setting_cmd(key)))
-    app.add_handler(CallbackQueryHandler(handle_callback))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_messages))
-    app.add_handler(MessageHandler(filters.PHOTO, handle_photos))
-    app.add_error_handler(on_error)
-
-    logger.info(f"Bot is running... version {BOT_VERSION}")
-    app.run_polling(drop_pending_updates=True, bootstrap_retries=-1)
-
-
-if __name__ == "__main__":
-    main()
+                    f"🚨 محاولة استخدام رقم عملية مسج
